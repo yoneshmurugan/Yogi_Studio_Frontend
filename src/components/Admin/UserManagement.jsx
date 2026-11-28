@@ -530,13 +530,14 @@ function EventDetail({
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [showUnlockModal, setShowUnlockModal] = useState(false);
 
-  const selectedPhotos = eventFolders.flatMap(f => f.photos || []).filter(p => p.is_selected);
+  const isSelected = (p) => p.is_selected || (event?.selectedPhotoIds && event.selectedPhotoIds.includes(p.id));
+  const selectedPhotos = eventFolders.flatMap(f => f.photos || []).filter(isSelected);
 
   const handleDownloadZip = async () => {
     // Collect all selected photos with their folder names
     const selectedPhotosWithFolder = eventFolders.flatMap(f => 
       (f.photos || [])
-        .filter(p => p.is_selected)
+        .filter(isSelected)
         .map(p => ({ ...p, folderName: f.name }))
     );
 
