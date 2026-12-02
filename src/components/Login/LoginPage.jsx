@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { LogIn, Eye, EyeOff, AlertCircle, Phone, KeyRound, ArrowLeft } from 'lucide-react';
 import { RecaptchaVerifier, signInWithPhoneNumber, signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from '../../lib/firebase';
+import { getValidCustomerToken } from '../../lib/api';
 import { Capacitor } from '@capacitor/core';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import GoldButton from '../ui/GoldButton';
@@ -30,10 +31,9 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
 
   const otpInputRef = useRef(null);
 
-  // Auto-login check
+  // Auto-login check (only if customer JWT is still valid/unexpired)
   useEffect(() => {
-    // Check if client is already logged in
-    const clientToken = localStorage.getItem('studio_session_token');
+    const clientToken = getValidCustomerToken();
     if (clientToken) {
       onLoginSuccess('customer');
       return;
