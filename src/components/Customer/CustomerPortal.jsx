@@ -12,6 +12,7 @@ import SuccessScreen from './SuccessScreen';
 import UndoToast from './UndoToast';
 import { Routes, Route, useNavigate, useParams, Navigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { CUSTOMER_TOKEN_KEY, getValidCustomerToken, clearCustomerSession, customerFetch } from '../../lib/api';
 
 export default function CustomerPortal() {
   return (
@@ -28,20 +29,28 @@ function CustomerPortalInner() {
   const navigate = useNavigate();
   const { eventId, folderId } = useParams();
   const queryClient = useQueryClient();
-  const token = localStorage.getItem('studio_session_token');
+  const token = getValidCustomerToken();
+  const isRedirectingRef = useRef(false);
 
-  const { data: eventsData, isLoading, error: queryError } = useQuery({
+  const handleSessionExpired = useCallback((alertMessage) => {
+    if (isRedirectingRef.current) return;
+    isRedirectingRef.current = true;
+    localStorage.removeItem(CUSTOMER_TOKEN_KEY);
+    sessionStorage.setItem('redirectUrl', window.location.pathname);
+    queryClient.clear();
+    if (alertMessage) alert(alertMessage);
+    navigate('/login', { replace: true });
+  }, [navigate, queryClient]);
+
+  const { data: eventsData, isLoading, error: queryError, refetch } = useQuery({
     queryKey: ['customer', 'events', token],
     queryFn: async () => {
       if (!token) throw new Error('No session token');
-      const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/events/current`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to fetch events');
+      const data = await customerFetch('/customer/events/current', {}, token);
       return data.events || [];
     },
     enabled: !!token,
+    retry: (failureCount, err) => err?.status !== 401 && failureCount < 1,
   });
 
   const events = eventsData || [];
@@ -51,9 +60,7 @@ function CustomerPortalInner() {
   const [showSignoutModal, setShowSignoutModal] = useState(false);
 
   const handleSignout = () => {
-    localStorage.removeItem('studio_session_token');
-    sessionStorage.removeItem('redirectUrl');
-    queryClient.clear();
+    clearCustomerSession(queryClient);
     navigate('/');
   };
 
@@ -105,21 +112,24 @@ function CustomerPortalInner() {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       
       saveTimeoutRef.current = setTimeout(() => {
-        fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/events/${activeEvent.id}/progress`, {
+        customerFetch(`/customer/events/${activeEvent.id}/progress`, {
           method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             selectedPhotoIds: [...selectedIds],
             rejectedPhotoIds: [...rejectedIds],
             photoComments: comments
           })
-        }).catch(err => console.error("Failed to sync progress:", err));
+        }, token).catch((err) => {
+          if (err?.status === 401) {
+            handleSessionExpired('Your session has expired. Please sign in again to continue saving your progress.');
+            return;
+          }
+          console.error("Failed to sync progress:", err);
+        });
       }, 2000);
     }
-  }, [activeEvent, selectedIds, rejectedIds, comments, token]);
+  }, [activeEvent, selectedIds, rejectedIds, comments, token, handleSessionExpired]);
   
   const [lightboxIdx, setLightboxIdx]   = useState(null);  // null = closed
   const [drawerOpen, setDrawerOpen]     = useState(false);
@@ -130,13 +140,15 @@ function CustomerPortalInner() {
   const [undoToast, setUndoToast]       = useState({ visible: false, message: '', action: null });
   const undoTimerRef = useRef(null);
 
-  // Redirect if no token
+  // Redirect if no token or backend rejects expired token with 401
   useEffect(() => {
     if (!token) {
       sessionStorage.setItem('redirectUrl', window.location.pathname);
       navigate('/login', { replace: true });
+    } else if (queryError?.status === 401) {
+      handleSessionExpired();
     }
-  }, [token, navigate]);
+  }, [token, queryError, navigate, handleSessionExpired]);
 
   // Sync URL eventId with activeEvent
   useEffect(() => {
@@ -232,19 +244,11 @@ function CustomerPortalInner() {
 
   // ── Finalise ──────────────────────────────────────────────────────────────
   const finaliseMutation = useMutation({
-    mutationFn: async () => {
-      const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/events/${activeEvent.id}/submit-selections`, {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ selectedPhotoIds: [...selectedIds], photoComments: comments })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to submit selections");
-      return data;
-    },
+    mutationFn: () => customerFetch(`/customer/events/${activeEvent.id}/submit-selections`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ selectedPhotoIds: [...selectedIds], photoComments: comments })
+    }, token),
     onSuccess: () => {
       setSubmitted(true);
       setActiveEvent(prev => ({ ...prev, status: 'awaiting_approval' }));
@@ -252,6 +256,10 @@ function CustomerPortalInner() {
     },
     onError: (err) => {
       console.error(err);
+      if (err?.status === 401) {
+        handleSessionExpired('Your session has expired. Please sign in again to submit your selections.');
+        return;
+      }
       alert("Error submitting selections: " + err.message);
     }
   });
@@ -263,15 +271,9 @@ function CustomerPortalInner() {
 
   // ── Edit Response ──────────────────────────────────────────────────────────
   const editResponseMutation = useMutation({
-    mutationFn: async () => {
-      const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/events/${activeEvent.id}/revert-selections`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to revert selections");
-      return data;
-    },
+    mutationFn: () => customerFetch(`/customer/events/${activeEvent.id}/revert-selections`, {
+      method: 'POST',
+    }, token),
     onSuccess: () => {
       setSubmitted(false);
       setActiveEvent(prev => ({ ...prev, status: 'selection_in_progress' }));
@@ -279,6 +281,10 @@ function CustomerPortalInner() {
     },
     onError: (err) => {
       console.error(err);
+      if (err?.status === 401) {
+        handleSessionExpired('Your session has expired. Please sign in again to edit your selections.');
+        return;
+      }
       alert("Error editing response: " + err.message);
     }
   });
@@ -292,7 +298,7 @@ function CustomerPortalInner() {
   const reviewedCount = validSelectedCount + validRejectedCount;
 
   // ── Loading & Error States ────────────────────────────────────────────────
-  if (isLoading) {
+  if (!token || isLoading || queryError?.status === 401) {
     return (
       <div className="min-h-screen bg-[#050505] flex items-center justify-center">
         <div className="w-6 h-6 border-2 border-gold/30 border-t-gold rounded-full animate-spin" />
@@ -300,7 +306,9 @@ function CustomerPortalInner() {
     );
   }
 
-  const isNoEvents = events.length === 0 || (error && error.toLowerCase().includes('no active events'));
+  const isNoEvents =
+    (error && error.toLowerCase().includes('no active events')) ||
+    (!error && eventsData !== undefined && events.length === 0);
 
   if (isNoEvents) {
     return (
@@ -388,13 +396,24 @@ function CustomerPortalInner() {
   if (error && !isNoEvents) {
     return (
       <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-6 text-center">
-        <p className="text-red-400 mb-4">{error}</p>
-        <button 
-          onClick={() => window.location.reload()} 
-          className="px-6 py-2 bg-white/10 hover:bg-white/15 rounded-lg text-white transition-colors cursor-pointer"
-        >
-          Try Again
-        </button>
+        <p className="text-red-400 mb-2 max-w-md">{error}</p>
+        <p className="text-silver/50 text-xs mb-6 max-w-sm">
+          Your photo selections remain safe. Please check your connection and try again, or sign out and log back in.
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          <button 
+            onClick={() => refetch()} 
+            className="px-6 py-2.5 bg-gold text-black font-medium rounded-lg hover:bg-gold-light transition-colors cursor-pointer text-sm"
+          >
+            Try Again
+          </button>
+          <button 
+            onClick={handleSignout} 
+            className="px-6 py-2.5 bg-white/10 hover:bg-white/15 rounded-lg text-white transition-colors cursor-pointer text-sm inline-flex items-center gap-2"
+          >
+            <LogOut className="w-4 h-4" /> Sign Out
+          </button>
+        </div>
       </div>
     );
   }
