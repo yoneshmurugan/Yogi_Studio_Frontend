@@ -104,7 +104,7 @@ export default function AdminOverview({ users, events, folders, onNavigate, onNa
   const totalUsers    = users.length;
   const totalEvents   = events.length;
   const awaitApproval = events.filter((e) => e.status === 'awaiting_approval').length;
-  const totalPhotos   = folders.reduce((s, f) => s + f.photos.length, 0);
+  const totalPhotos   = folders.reduce((s, f) => s + (f.photos?.length || 0), 0);
 
   const inProgressEvents = [...events]
     .filter((e) => e.status === 'pending' || e.status === 'active')

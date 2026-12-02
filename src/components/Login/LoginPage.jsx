@@ -3,7 +3,13 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { LogIn, Eye, EyeOff, AlertCircle, Phone, KeyRound, ArrowLeft } from 'lucide-react';
 import { RecaptchaVerifier, signInWithPhoneNumber, signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from '../../lib/firebase';
-import { getValidCustomerToken } from '../../lib/api';
+import {
+  ADMIN_AUTH_KEY,
+  ADMIN_TOKEN_KEY,
+  clearAdminSession,
+  getValidAdminToken,
+  getValidCustomerToken,
+} from '../../lib/api';
 import { Capacitor } from '@capacitor/core';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import GoldButton from '../ui/GoldButton';
@@ -31,20 +37,25 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
 
   const otpInputRef = useRef(null);
 
-  // Auto-login check (only if customer JWT is still valid/unexpired)
+  // Auto-login check (only if customer JWT or admin Firebase session is still valid)
   useEffect(() => {
+    let active = true;
     const clientToken = getValidCustomerToken();
     if (clientToken) {
       onLoginSuccess('customer');
       return;
     }
 
-    // Check if admin is already logged in
-    const adminToken = localStorage.getItem('adminToken');
-    if (adminToken) {
-      onLoginSuccess('admin');
-      return;
-    }
+    (async () => {
+      const adminToken = await getValidAdminToken();
+      if (active && adminToken) {
+        onLoginSuccess('admin');
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
   }, [onLoginSuccess]);
 
   // Clear stale reCAPTCHA instances (important for React Hot Reload)
@@ -219,27 +230,38 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
     e.preventDefault();
     setError('');
     setIsLoading(true);
+    const trimmedEmail = email.trim();
 
     try {
       let idToken = '';
       if (Capacitor.isNativePlatform()) {
         // --- Native Flow using Capacitor Firebase Plugin ---
-        await FirebaseAuthentication.signInWithEmailAndPassword({ email, password });
+        const signInResult = await FirebaseAuthentication.signInWithEmailAndPassword({
+          email: trimmedEmail,
+          password,
+        });
         const tokenRes = await FirebaseAuthentication.getIdToken({ forceRefresh: true });
-        idToken = tokenRes.token;
+        idToken = tokenRes?.token || signInResult?.credential?.idToken || '';
       } else {
         // --- Web Flow using Firebase JS SDK ---
-        const userCredential = await signInWithEmailAndPassword(auth, email, password);
+        const userCredential = await signInWithEmailAndPassword(auth, trimmedEmail, password);
         idToken = await userCredential.user.getIdToken(true);
       }
-      
-      // Store token for backend auth verification
-      sessionStorage.setItem('adminToken', idToken);
-      sessionStorage.setItem('adminAuth', 'true'); // Keep for UI state backward compatibility
-      
+
+      if (!idToken) {
+        throw new Error('Failed to retrieve authentication token. Please try again.');
+      }
+
+      // Clear any stale customer/sessionStorage tokens and persist admin session in localStorage
+      clearAdminSession();
+      localStorage.setItem(ADMIN_TOKEN_KEY, idToken);
+      localStorage.setItem(ADMIN_AUTH_KEY, 'true');
+
+      setIsLoading(false);
       onLoginSuccess('admin');
     } catch (err) {
       console.error("Admin Login Error:", err);
+      clearAdminSession();
       setError(err.message || 'Invalid admin credentials or unauthorized.');
       setIsLoading(false);
     }

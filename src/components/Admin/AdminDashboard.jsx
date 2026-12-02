@@ -11,9 +11,12 @@ import PortfolioManager from './PortfolioManager';
 import UserManagement   from './UserManagement';
 import AIPhotoModel     from './AIPhotoModel';
 import { ref, deleteObject, listAll } from 'firebase/storage';
-import { storage } from '../../lib/firebase';
+import { signOut } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import { storage, auth } from '../../lib/firebase';
 import yogiLogo from '../../assets/Headerlogo.png';
-import { adminFetch } from '../../lib/api';
+import { adminFetch, clearAdminSession } from '../../lib/api';
 
 // ── Seed data ─────────────────────────────────────────────────────────────────
 export const seedUsers = [
@@ -54,6 +57,20 @@ export default function AdminDashboard() {
   // Extract 'overview', 'users', etc. from the URL
   const pathParts = location.pathname.split('/');
   const activeTab = pathParts[2] || 'overview';
+
+  const handleLogout = async () => {
+    clearAdminSession();
+    try {
+      if (Capacitor.isNativePlatform()) {
+        await FirebaseAuthentication.signOut();
+      } else if (auth.currentUser) {
+        await signOut(auth);
+      }
+    } catch (err) {
+      console.error('Admin sign out error:', err);
+    }
+    navigate('/');
+  };
 
   // ── Shared state ─────────────────────────────────────────────────────────
   const [users,   setUsers]   = useState([]);
@@ -462,7 +479,7 @@ export default function AdminDashboard() {
             <div className="w-8 h-8 md:w-9 md:h-9 rounded-full flex items-center justify-center shrink-0 overflow-hidden border border-white/10">
               <img src={yogiLogo} alt="Admin Profile" className="w-full h-full object-cover" />
             </div>
-            <button onClick={() => navigate('/')} title="Logout" className="p-2 ml-1 md:ml-0 rounded-lg text-silver/40 hover:text-white hover:bg-white/[0.05] transition-colors">
+            <button onClick={handleLogout} title="Logout" className="p-2 ml-1 md:ml-0 rounded-lg text-silver/40 hover:text-red-400 hover:bg-red-500/[0.08] transition-colors">
               <LogOut className="w-4 h-4 md:w-5 md:h-5" />
             </button>
           </div>

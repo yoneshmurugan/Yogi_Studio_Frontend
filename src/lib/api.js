@@ -1,5 +1,11 @@
 // src/lib/api.js
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import { auth } from './firebase';
+
 export const CUSTOMER_TOKEN_KEY = 'studio_session_token';
+export const ADMIN_TOKEN_KEY = 'adminToken';
+export const ADMIN_AUTH_KEY = 'adminAuth';
 
 /**
  * Decodes a JWT payload and checks if it is malformed or expired.
@@ -78,22 +84,111 @@ export const customerFetch = async (path, options = {}, explicitToken = null) =>
   return data;
 };
 
+/**
+ * Clears stored admin auth state from both localStorage and sessionStorage.
+ */
+export const clearAdminSession = () => {
+  localStorage.removeItem(ADMIN_TOKEN_KEY);
+  localStorage.removeItem(ADMIN_AUTH_KEY);
+  sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  sessionStorage.removeItem(ADMIN_AUTH_KEY);
+};
+
+/**
+ * Fetches a fresh Firebase ID token for the currently signed-in admin user
+ * using Capacitor native Firebase Auth on iOS/Android or the Web SDK in browsers.
+ */
+export const refreshAdminToken = async (forceRefresh = false) => {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const current = await FirebaseAuthentication.getCurrentUser();
+      if (current?.user) {
+        const res = await FirebaseAuthentication.getIdToken({ forceRefresh });
+        if (res?.token) {
+          localStorage.setItem(ADMIN_TOKEN_KEY, res.token);
+          localStorage.setItem(ADMIN_AUTH_KEY, 'true');
+          return res.token;
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to refresh native Firebase admin token:', err);
+    }
+    return null;
+  }
+
+  if (auth.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken(forceRefresh);
+      if (token) {
+        localStorage.setItem(ADMIN_TOKEN_KEY, token);
+        localStorage.setItem(ADMIN_AUTH_KEY, 'true');
+        return token;
+      }
+    } catch (err) {
+      console.warn('Failed to refresh web Firebase admin token:', err);
+    }
+  }
+
+  return null;
+};
+
+/**
+ * Returns a valid (unexpired) admin ID token if available, refreshing if needed.
+ */
+export const getValidAdminToken = async () => {
+  const isAuthed = localStorage.getItem(ADMIN_AUTH_KEY) === 'true' || sessionStorage.getItem(ADMIN_AUTH_KEY) === 'true';
+  if (!isAuthed) return null;
+
+  const stored = localStorage.getItem(ADMIN_TOKEN_KEY) || sessionStorage.getItem(ADMIN_TOKEN_KEY);
+  if (stored && !isJwtExpired(stored)) {
+    localStorage.setItem(ADMIN_TOKEN_KEY, stored);
+    localStorage.setItem(ADMIN_AUTH_KEY, 'true');
+    return stored;
+  }
+
+  const refreshed = await refreshAdminToken(true);
+  if (refreshed) return refreshed;
+
+  clearAdminSession();
+  return null;
+};
+
 export const adminFetch = async (path, options = {}) => {
-  const token = sessionStorage.getItem('adminToken');
-  const headers = {
-    ...options.headers,
-    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-  };
+  let token = await refreshAdminToken(false);
+
+  if (!token) {
+    const stored = localStorage.getItem(ADMIN_TOKEN_KEY) || sessionStorage.getItem(ADMIN_TOKEN_KEY);
+    if (stored && isJwtExpired(stored)) {
+      token = await refreshAdminToken(true);
+    } else {
+      token = stored;
+    }
+  }
 
   const url = `${import.meta.env.VITE_API_BASE_URL}${path}`;
-  const response = await fetch(url, { ...options, headers });
-  
+  const makeRequest = (authToken) => fetch(url, {
+    ...options,
+    headers: {
+      ...options.headers,
+      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+    },
+  });
+
+  let response = await makeRequest(token);
+
+  if (response.status === 401) {
+    const forcedToken = await refreshAdminToken(true);
+    if (forcedToken && forcedToken !== token) {
+      response = await makeRequest(forcedToken);
+    }
+  }
+
   if (response.status === 401 || response.status === 403) {
-    // Optionally trigger a logout or redirect here
-    console.error("Admin Auth Error: Token may be expired");
-    sessionStorage.removeItem('adminToken');
-    sessionStorage.removeItem('adminAuth');
-    window.location.reload();
+    console.error('Admin Auth Error: Token expired or unauthorized');
+    clearAdminSession();
+    if (window.location.pathname.includes('/admin')) {
+      window.location.replace('/login');
+    }
   }
 
   return response;
