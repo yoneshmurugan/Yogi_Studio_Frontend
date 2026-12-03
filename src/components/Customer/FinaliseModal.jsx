@@ -1,7 +1,17 @@
 import { motion, AnimatePresence } from 'framer-motion';
 import { Heart, X, Send, AlertCircle, CheckCircle2 } from 'lucide-react';
 
-export default function FinaliseModal({ isOpen, onConfirm, onCancel, selectedCount, rejectedCount, totalCount }) {
+export default function FinaliseModal({
+  isOpen,
+  onConfirm,
+  onCancel,
+  selectedCount,
+  rejectedCount,
+  totalCount,
+  savedFoldersCount = 0,
+  totalFoldersCount = 0,
+  unsavedChangesCount = 0,
+}) {
   const unreviewedCount = totalCount - selectedCount - rejectedCount;
 
   if (!isOpen) return null;
@@ -44,7 +54,7 @@ export default function FinaliseModal({ isOpen, onConfirm, onCancel, selectedCou
           </p>
 
           {/* Stats */}
-          <div className="grid grid-cols-3 gap-2 sm:gap-3 mb-6">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3 mb-4">
             <div className="glass rounded-2xl p-2 sm:p-4 text-center border border-gold/10">
               <Heart className="w-4 h-4 sm:w-5 sm:h-5 text-gold fill-current mx-auto mb-1 sm:mb-2" />
               <p className="text-xl sm:text-2xl font-serif text-gold font-light">{selectedCount}</p>
@@ -61,6 +71,43 @@ export default function FinaliseModal({ isOpen, onConfirm, onCancel, selectedCou
               <p className="text-silver/40 text-[9px] sm:text-[10px] uppercase tracking-wider mt-0.5">Skipped</p>
             </div>
           </div>
+
+          {/* Folder Readiness Summary */}
+          {totalFoldersCount > 0 && (
+            <div className={`flex items-start gap-2.5 p-3 rounded-xl border mb-4 text-xs ${
+              unsavedChangesCount > 0
+                ? 'bg-amber-400/5 border-amber-400/20 text-amber-300'
+                : savedFoldersCount === totalFoldersCount
+                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                : 'bg-white/[0.03] border-white/10 text-silver/70'
+            }`}>
+              <CheckCircle2 className={`w-4 h-4 flex-shrink-0 mt-0.5 ${
+                unsavedChangesCount > 0
+                  ? 'text-amber-400'
+                  : savedFoldersCount === totalFoldersCount
+                  ? 'text-emerald-400'
+                  : 'text-gold/80'
+              }`} />
+              <div>
+                <p className="font-medium text-white">
+                  {savedFoldersCount} / {totalFoldersCount} folders saved
+                </p>
+                {unsavedChangesCount > 0 ? (
+                  <p className="text-amber-300/80 text-[11px] mt-0.5">
+                    {unsavedChangesCount} folder{unsavedChangesCount === 1 ? '' : 's'} edited since last save — finalising submits all current choices.
+                  </p>
+                ) : savedFoldersCount < totalFoldersCount ? (
+                  <p className="text-silver/50 text-[11px] mt-0.5">
+                    Finalising submits all current selections across every folder.
+                  </p>
+                ) : (
+                  <p className="text-emerald-300/80 text-[11px] mt-0.5">
+                    All folders saved and ready to send.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Warning if unreviewed photos */}
           {unreviewedCount > 0 && (

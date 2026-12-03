@@ -1,35 +1,97 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Folder, FolderOpen, Upload, Trash2, Edit2, Download, ExternalLink, Mail, MessageSquare, 
-  ChevronDown, ChevronUp, Lock, CheckCircle2, AlertCircle, RefreshCw, Smartphone,
-  Search, UserX, ChevronRight, Plus, Calendar, Share2, MessageCircle, Copy,
-  Check, X, FileImage, QrCode, SlidersHorizontal, Phone, Camera, CheckSquare, ArrowLeft, Star, Unlock
+  Folder, FolderOpen, Upload, Trash2, Edit2, Download, Mail,
+  ChevronDown, ChevronUp, CheckCircle2, RefreshCw,
+  Search, UserX, ChevronRight, Plus, Calendar, MessageCircle, Copy,
+  Check, X, FileImage, Phone, Camera, CheckSquare, ArrowLeft, Star, Unlock
 } from 'lucide-react';
 import { QRCode } from 'react-qr-code';
 import imageCompression from 'browser-image-compression';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { ref, uploadBytes, getDownloadURL, listAll } from 'firebase/storage';
 import { storage } from '../../lib/firebase';
 import { ErrorBoundary } from '../ErrorBoundary';
 import JSZip from 'jszip';
-import { saveAs } from 'file-saver';
 import { saveFileHelper } from '../../lib/nativeSave';
-import { useParams, useNavigate } from 'react-router-dom';
+import { adminFetch, acknowledgeFolderDownload } from '../../lib/api';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const CATEGORIES = ['Wedding', 'Engagement', 'Portrait', 'Corporate', 'Other'];
 
 const STATUS_META = {
-  pending:           { label: 'Draft',        cls: 'bg-white/5 text-silver/50 border-white/10' },
-  active:            { label: 'Ready for Client', cls: 'bg-gold/10 text-gold border-gold/20',            pulse: true },
-  awaiting_approval: { label: 'Done Selection',cls: 'bg-blue-400/10 text-blue-400 border-blue-400/20' },
-  complete:          { label: 'Reviewed',         cls: 'bg-emerald-400/10 text-emerald-400 border-emerald-400/20' },
-  downloaded:        { label: 'Downloaded',       cls: 'bg-purple-400/10 text-purple-400 border-purple-400/20' },
+  pending:               { label: 'Draft',            cls: 'bg-white/5 text-silver/50 border-white/10' },
+  active:                { label: 'Ready for Client', cls: 'bg-gold/10 text-gold border-gold/20', pulse: true },
+  selection_in_progress: { label: 'In Progress',      cls: 'bg-amber-400/10 text-amber-400 border-amber-400/20', pulse: true },
+  awaiting_approval:     { label: 'Done Selection',   cls: 'bg-blue-400/10 text-blue-400 border-blue-400/20' },
+  complete:              { label: 'Reviewed',         cls: 'bg-emerald-400/10 text-emerald-400 border-emerald-400/20' },
+  downloaded:            { label: 'Downloaded',       cls: 'bg-purple-400/10 text-purple-400 border-purple-400/20' },
 };
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 function initials(name = '') {
   return name.split(' ').map((w) => w[0]).filter(Boolean).slice(0, 2).join('').toUpperCase();
+}
+
+function isPhotoSelectedForEvent(photo, event) {
+  return Boolean(photo?.is_selected || (event?.selectedPhotoIds && event.selectedPhotoIds.includes(photo?.id)));
+}
+
+function getPhotoCommentForEvent(photo, event) {
+  if (event?.photoComments && Object.prototype.hasOwnProperty.call(event.photoComments, photo?.id)) {
+    return event.photoComments[photo.id] || '';
+  }
+  return photo?.comment || '';
+}
+
+function formatSavedDateTime(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+async function exportFoldersZip({ event, foldersToZip, zipSuffix, dialogTitle }) {
+  const zip = new JSZip();
+  const safeName = (event?.eventName || 'Event').replace(/[^a-zA-Z0-9]/g, '_');
+  const rootFolder = zip.folder(`${safeName}_${zipSuffix}`);
+
+  foldersToZip.forEach((folder) => {
+    const subFolder = rootFolder.folder(folder.name || 'Other');
+    const selectedPhotos = (folder.photos || []).filter((p) => isPhotoSelectedForEvent(p, event));
+    const commentLines = [];
+
+    selectedPhotos.forEach((photo) => {
+      let fileName = photo.name || photo.filename || photo.id;
+      const comment = getPhotoCommentForEvent(photo, event).trim();
+      if (comment) {
+        commentLines.push(`${fileName}: ${comment}`);
+        const safeComment = comment.replace(/[^a-zA-Z0-9 _-]/g, '').trim();
+        if (safeComment) fileName = `(${safeComment}) ${fileName}`;
+      }
+      // Add an EMPTY 0-byte file instead of downloading the real image for instant zero-bandwidth export
+      subFolder.file(fileName, new Blob([]));
+    });
+
+    if (commentLines.length > 0) {
+      subFolder.file('comments.txt', commentLines.join('\n'));
+    } else if (selectedPhotos.length === 0) {
+      subFolder.file('_selection_summary.txt', '0 photos selected by client in this folder.\n');
+    }
+  });
+
+  const content = await zip.generateAsync({ type: 'blob' });
+  const zipFileName = `${safeName}_${zipSuffix}.zip`;
+  await saveFileHelper(content, zipFileName, dialogTitle || 'Save Selections Zip');
 }
 
 function StatusBadge({ status }) {
@@ -44,29 +106,29 @@ function StatusBadge({ status }) {
 
 function Breadcrumb({ crumbs }) {
   return (
-      <div className="flex items-center gap-2 sm:gap-3 overflow-x-auto hide-scrollbar whitespace-nowrap pb-2 -mx-2 px-2 sm:mx-0 sm:px-0">
-        <button
-          onClick={crumbs[0].onClick}
-          className="p-2 -ml-2 rounded-xl text-silver/40 hover:text-white hover:bg-white/5 transition-all"
-        >
-          <ArrowLeft className="w-5 h-5" />
-        </button>
-        {crumbs.map((c, i) => (
-          <div key={i} className="flex items-center gap-2">
-            {i > 0 && <ChevronRight className="w-4 h-4 text-silver/30" />}
-            {c.onClick ? (
-              <button
-                onClick={c.onClick}
-                className="text-silver/50 hover:text-gold transition-colors font-medium"
-              >
-                {c.label}
-              </button>
-            ) : (
-              <span className="text-white font-medium">{c.label}</span>
-            )}
-          </div>
-        ))}
-      </div>
+    <div className="flex items-center gap-2 sm:gap-3 overflow-x-auto hide-scrollbar whitespace-nowrap pb-2 -mx-2 px-2 sm:mx-0 sm:px-0">
+      <button
+        onClick={crumbs[0].onClick}
+        className="p-2 -ml-2 rounded-xl text-silver/40 hover:text-white hover:bg-white/5 transition-all"
+      >
+        <ArrowLeft className="w-5 h-5" />
+      </button>
+      {crumbs.map((c, i) => (
+        <div key={i} className="flex items-center gap-2">
+          {i > 0 && <ChevronRight className="w-4 h-4 text-silver/30" />}
+          {c.onClick ? (
+            <button
+              onClick={c.onClick}
+              className="text-silver/50 hover:text-gold transition-colors font-medium"
+            >
+              {c.label}
+            </button>
+          ) : (
+            <span className="text-white font-medium">{c.label}</span>
+          )}
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -80,7 +142,7 @@ function CreateEventModal({ user, onSubmit, onCancel }) {
   const handleSubmit = (e) => {
     e.preventDefault();
     if (!form.eventName || !form.category) return;
-    
+
     onSubmit({
       customerPhone: user.phone,
       customerName: user.name,
@@ -161,56 +223,247 @@ function CreateEventModal({ user, onSubmit, onCancel }) {
   );
 }
 
+// ── Global Upload Queue Manager ────────────────────────────────────────────────
+const uploadQueue = [];
+let isUploadingGlobal = false;
+
+const enqueueUpload = (folderId, files, onProgress, onBatchComplete, onComplete, onError) => {
+  const existingJob = uploadQueue.find(j => String(j.folderId) === String(folderId));
+  if (existingJob) {
+    existingJob.files.push(...files);
+  } else {
+    uploadQueue.push({ folderId, files: [...files], onProgress, onBatchComplete, onComplete, onError });
+  }
+  processGlobalQueue();
+};
+
+const processGlobalQueue = async () => {
+  if (isUploadingGlobal) return;
+  if (uploadQueue.length === 0) return;
+
+  isUploadingGlobal = true;
+
+  while (uploadQueue.length > 0) {
+    const job = uploadQueue[0];
+    const { folderId, files, onProgress, onBatchComplete, onComplete, onError } = job;
+    let processedCount = 0;
+    const BATCH_SIZE = 5;
+
+    try {
+      let i = 0;
+      while (i < files.length) {
+        const batch = files.slice(i, i + BATCH_SIZE);
+        const batchUploadedPhotos = [];
+
+        await Promise.all(batch.map(async (file) => {
+          try {
+            const options = { maxSizeMB: 0.15, maxWidthOrHeight: 1600, useWebWorker: true, initialQuality: 0.7 };
+            const compressedFile = await imageCompression(file, options);
+            const fileName = file.name;
+            const storageRef = ref(storage, `events/folders/${folderId}/${fileName}`);
+            await uploadBytes(storageRef, compressedFile);
+            const downloadUrl = await getDownloadURL(storageRef);
+
+            batchUploadedPhotos.push({
+              id: fileName, url: downloadUrl, name: file.name, size: (compressedFile.size / 1024).toFixed(0) + ' KB',
+            });
+          } catch (err) {
+            console.error("Upload failed for file:", file.name, err);
+          }
+          processedCount++;
+          if (onProgress) onProgress(Math.round((processedCount / files.length) * 100), processedCount, files.length);
+        }));
+
+        // Save incrementally after each batch
+        if (batchUploadedPhotos.length > 0 && onBatchComplete) {
+          onBatchComplete(folderId, batchUploadedPhotos);
+        }
+
+        i += BATCH_SIZE;
+      }
+
+      if (onComplete) {
+        onComplete(folderId);
+      }
+    } catch (err) {
+      if (onError) onError(err);
+    }
+
+    uploadQueue.shift();
+  }
+
+  isUploadingGlobal = false;
+};
+
 // ── Folder Card ────────────────────────────────────────────────────────────────
-function FolderCard({ folder, user, onAddPhotos, onDeletePhoto, onDelete, onRename, onSetCoverImage }) {
-  const [expanded, setExpanded] = useState(false);
+function FolderCard({
+  folder,
+  user,
+  event,
+  isHighlighted = false,
+  onAddPhotos,
+  onDeletePhoto,
+  onDelete,
+  onRename,
+  onSetCoverImage,
+  onAcknowledgeFolder,
+}) {
+  const [expanded, setExpanded] = useState(Boolean(isHighlighted));
+  const [prevHighlighted, setPrevHighlighted] = useState(isHighlighted);
+  if (isHighlighted !== prevHighlighted) {
+    setPrevHighlighted(isHighlighted);
+    if (isHighlighted) setExpanded(true);
+  }
   const [renaming, setRenaming] = useState(false);
   const [newName, setNewName]   = useState(folder.name);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [queueStatus, setQueueStatus] = useState(null);
+  const [syncing, setSyncing] = useState(false);
+  const [downloadingFolderZip, setDownloadingFolderZip] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(50);
   const fileRef = useRef();
+  const observerRef = useRef(null);
+  const cardRef = useRef(null);
+
+  const photos = folder.photos || [];
+  const fp = event?.folderProgress?.[String(folder.id)];
+  const selCount = photos.filter((p) => isPhotoSelectedForEvent(p, event)).length;
+  const isSaved = fp?.status === 'saved';
+  const isNew = isSaved && !fp.adminDownloadedAt;
+  const isUpdated = isSaved && Boolean(fp.adminDownloadedAt && fp.savedAt && fp.savedAt > fp.adminDownloadedAt);
+
+  useEffect(() => {
+    if (isHighlighted) {
+      const timer = setTimeout(() => {
+        cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 150);
+      return () => clearTimeout(timer);
+    }
+  }, [isHighlighted]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries[0].isIntersecting) {
+        setVisibleCount((prev) => Math.min(prev + 50, photos.length));
+      }
+    }, { rootMargin: '100px' });
+
+    if (observerRef.current) observer.observe(observerRef.current);
+    return () => observer.disconnect();
+  }, [expanded, photos.length]);
+
+  const handleSyncFromCloud = async () => {
+    try {
+      setSyncing(true);
+      const folderRef = ref(storage, `events/folders/${folder.id}`);
+      const res = await listAll(folderRef);
+      const allItems = res.items || [];
+
+      if (allItems.length === 0) {
+        setSyncing(false);
+        return;
+      }
+
+      const missingPhotos = [];
+      const currentIds = new Set(photos.map((p) => p.id));
+
+      for (let i = 0; i < allItems.length; i += 10) {
+        const batch = allItems.slice(i, i + 10);
+        await Promise.all(batch.map(async (itemRef) => {
+          if (!currentIds.has(itemRef.name)) {
+            try {
+              const dlUrl = await getDownloadURL(itemRef);
+              missingPhotos.push({
+                id: itemRef.name,
+                name: itemRef.name,
+                url: dlUrl,
+                size: '150 KB',
+              });
+            } catch {
+              // ignore individual download URL failure
+            }
+          }
+        }));
+      }
+
+      if (missingPhotos.length > 0) {
+        onAddPhotos(folder.id, missingPhotos);
+      }
+    } catch (err) {
+      console.error("Sync error:", err);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleDownloadFolderZip = async () => {
+    if (downloadingFolderZip) return;
+    setDownloadingFolderZip(true);
+    try {
+      const safeFolderName = (folder.name || 'Folder').replace(/[^a-zA-Z0-9]/g, '_');
+      await exportFoldersZip({
+        event,
+        foldersToZip: [folder],
+        zipSuffix: `${safeFolderName}_Selections`,
+        dialogTitle: `Save ${folder.name} Selections Zip`,
+      });
+
+      if (event?.id) {
+        try {
+          const ackRes = await acknowledgeFolderDownload(
+            event.id,
+            folder.id,
+            event.customerPhone || user?.phone || ''
+          );
+          onAcknowledgeFolder?.(
+            event.id,
+            folder.id,
+            ackRes?.folderProgressEntry || ackRes?.folderProgress || { adminDownloadedAt: ackRes?.adminDownloadedAt }
+          );
+        } catch (ackErr) {
+          console.error('Failed to acknowledge folder download:', ackErr);
+        }
+      }
+    } catch (err) {
+      console.error('Folder zip generation failed:', err);
+      alert('Failed to create folder zip file.');
+    } finally {
+      setDownloadingFolderZip(false);
+    }
+  };
 
   const processAndUploadFiles = async (files) => {
     setUploading(true);
     setProgress(0);
-    const uploadedPhotos = [];
+    setQueueStatus((prev) => ({
+      processed: prev?.processed || 0,
+      total: (prev?.total || 0) + files.length,
+      status: prev?.status || 'queued',
+    }));
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      try {
-        // Compress image to ~100-150KB
-        const options = {
-          maxSizeMB: 0.15,
-          maxWidthOrHeight: 1600,
-          useWebWorker: true,
-          initialQuality: 0.7, // Helps to drop quality further if needed
-        };
-        const compressedFile = await imageCompression(file, options);
-        
-        // Upload to Firebase Storage using the exact original file name
-        const fileName = file.name;
-        const fileRef = ref(storage, `events/folders/${folder.id}/${fileName}`);
-        
-        await uploadBytes(fileRef, compressedFile);
-        const downloadUrl = await getDownloadURL(fileRef);
-
-        uploadedPhotos.push({
-          id: fileName,
-          url: downloadUrl,
-          name: file.name,
-          size: (compressedFile.size / 1024).toFixed(0) + ' KB',
-        });
-      } catch (err) {
-        console.error("Upload failed for file:", file.name, err);
+    enqueueUpload(
+      folder.id,
+      files,
+      (progPct, processed, total) => {
+        setProgress(progPct);
+        setQueueStatus({ processed, total, status: 'uploading' });
+      },
+      (fId, newPhotos) => {
+        onAddPhotos(fId, newPhotos);
+      },
+      () => {
+        setUploading(false);
+        setQueueStatus(null);
+        setProgress(0);
+      },
+      (err) => {
+        console.error(err);
+        setUploading(false);
+        setQueueStatus(null);
       }
-      setProgress(Math.round(((i + 1) / files.length) * 100));
-    }
-    
-    if (uploadedPhotos.length > 0) {
-      onAddPhotos(folder.id, uploadedPhotos);
-    }
-    setUploading(false);
-    setProgress(0);
+    );
   };
 
   const handleFileInput = async (e) => {
@@ -233,59 +486,117 @@ function FolderCard({ folder, user, onAddPhotos, onDeletePhoto, onDelete, onRena
   };
 
   return (
-    <motion.div layout className="glass rounded-xl overflow-hidden border border-white/[0.05]">
+    <motion.div
+      ref={cardRef}
+      layout
+      className={`glass rounded-xl overflow-hidden border transition-all ${
+        isHighlighted
+          ? 'border-gold/70 ring-2 ring-gold/30 bg-gold/[0.04]'
+          : isSaved
+          ? 'border-emerald-500/25'
+          : 'border-white/[0.05]'
+      }`}
+    >
       {/* Folder header */}
-      <div className="flex items-center gap-3 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-2 sm:gap-3 px-4 py-3">
         <div className="w-9 h-9 rounded-lg bg-gold/10 border border-gold/15 flex items-center justify-center flex-shrink-0">
           {expanded
             ? <FolderOpen className="w-4 h-4 text-gold" />
             : <Folder className="w-4 h-4 text-gold/70" />}
         </div>
 
-        {renaming ? (
-          <input
-            autoFocus
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') handleRenameConfirm();
-              if (e.key === 'Escape') setRenaming(false);
-            }}
-            onBlur={handleRenameConfirm}
-            className="flex-1 bg-transparent border-b border-gold/40 text-white text-sm focus:outline-none"
-          />
-        ) : (
-          <button
-            onClick={() => setRenaming(true)}
-            className="flex-1 text-left text-white text-sm font-medium hover:text-gold transition-colors"
-          >
-            {folder.name}
-          </button>
-        )}
-
-        <span className="text-silver/40 text-xs">{folder.photos.length} photos</span>
+        <div className="flex-1 min-w-[140px]">
+          {renaming ? (
+            <input
+              autoFocus
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleRenameConfirm();
+                if (e.key === 'Escape') setRenaming(false);
+              }}
+              onBlur={handleRenameConfirm}
+              className="w-full bg-transparent border-b border-gold/40 text-white text-sm focus:outline-none"
+            />
+          ) : (
+            <button
+              onClick={() => setRenaming(true)}
+              className="text-left text-white text-sm font-medium hover:text-gold transition-colors block truncate max-w-full"
+            >
+              {folder.name}
+            </button>
+          )}
+          <div className="flex flex-wrap items-center gap-2 mt-0.5">
+            <span className="text-silver/40 text-xs">{photos.length} photos</span>
+            {isSaved ? (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                <span>
+                  Saved ✓ · {selCount} selected
+                  {fp.savedAt ? ` · ${formatSavedDateTime(fp.savedAt)}` : ''}
+                </span>
+                {(isNew || isUpdated) && (
+                  <span className="inline-flex items-center gap-1 ml-0.5 px-1.5 py-0.5 rounded-full bg-amber-400 text-black text-[9px] font-bold uppercase tracking-wider">
+                    <span className="w-1.5 h-1.5 rounded-full bg-black animate-pulse" />
+                    {isNew ? 'New' : 'Updated'}
+                  </span>
+                )}
+              </span>
+            ) : selCount > 0 ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-gold/10 text-gold border border-gold/20">
+                {selCount} selected (draft)
+              </span>
+            ) : null}
+          </div>
+        </div>
 
         {/* Action buttons */}
-        <button
-          onClick={() => fileRef.current?.click()}
-          className="p-1.5 rounded-lg bg-gold/10 text-gold hover:bg-gold/20 transition-colors"
-          title="Upload photos"
-        >
-          <Upload className="w-3.5 h-3.5" />
-        </button>
-        <button
-          onClick={() => onDelete(folder.id)}
-          className="p-1.5 rounded-lg bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors"
-          title="Delete folder"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
-        <button
-          onClick={() => setExpanded((e) => !e)}
-          className="p-1.5 rounded-lg text-silver/40 hover:text-white hover:bg-white/5 transition-colors"
-        >
-          {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-1.5 sm:gap-2 ml-auto">
+          {(isSaved || selCount > 0) && (
+            <button
+              type="button"
+              onClick={handleDownloadFolderZip}
+              disabled={downloadingFolderZip}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-medium transition-colors disabled:opacity-50"
+              title="Download folder selections (.zip)"
+            >
+              {downloadingFolderZip ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">{downloadingFolderZip ? 'Zipping...' : 'Download (.zip)'}</span>
+            </button>
+          )}
+          <button
+            onClick={handleSyncFromCloud}
+            disabled={syncing}
+            className={`p-1.5 rounded-lg transition-colors ${syncing ? 'bg-blue-500/20 text-blue-400 animate-pulse' : 'bg-blue-500/10 text-blue-400 hover:bg-blue-500/20'}`}
+            title="Sync missing photos from Cloud"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            onClick={() => fileRef.current?.click()}
+            className="p-1.5 rounded-lg bg-gold/10 text-gold hover:bg-gold/20 transition-colors"
+            title="Upload photos"
+          >
+            <Upload className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => onDelete(folder.id)}
+            className="p-1.5 rounded-lg bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors"
+            title="Delete folder"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => setExpanded((e) => !e)}
+            className="p-1.5 rounded-lg text-silver/40 hover:text-white hover:bg-white/5 transition-colors"
+          >
+            {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+        </div>
 
         <input ref={fileRef} type="file" multiple accept="image/*" className="hidden" onChange={handleFileInput} />
       </div>
@@ -304,13 +615,19 @@ function FolderCard({ folder, user, onAddPhotos, onDeletePhoto, onDelete, onRena
               {/* Drop zone / Upload State */}
               {uploading ? (
                 <div className="flex flex-col items-center justify-center py-6 rounded-xl border border-white/5 bg-white/[0.02]">
-                  <RefreshCw className="w-5 h-5 text-gold animate-spin mb-3" />
-                  <p className="text-white text-sm font-medium mb-1">Compressing & Uploading...</p>
-                  <p className="text-silver/40 text-xs">{progress}% Complete</p>
+                  <RefreshCw className={`w-5 h-5 text-gold mb-3 ${queueStatus?.status === 'uploading' ? 'animate-spin' : 'opacity-50'}`} />
+                  <p className="text-white text-sm font-medium mb-1">
+                    {queueStatus?.status === 'uploading' ? 'Compressing & Uploading...' : 'Queued (Waiting to start)...'}
+                  </p>
+                  <p className="text-silver/40 text-xs">
+                    {queueStatus?.status === 'uploading'
+                      ? `${progress}% Complete (${queueStatus.processed}/${queueStatus.total})`
+                      : `${queueStatus?.total || 0} files queued`}
+                  </p>
                   <div className="w-48 h-1 bg-white/10 rounded-full mt-3 overflow-hidden">
-                    <div 
-                      className="h-full bg-gold transition-all duration-300"
-                      style={{ width: `${progress}%` }}
+                    <div
+                      className={`h-full transition-all duration-300 ${queueStatus?.status === 'uploading' ? 'bg-gold' : 'bg-silver/40'}`}
+                      style={{ width: `${queueStatus?.status === 'uploading' ? progress : 100}%` }}
                     />
                   </div>
                 </div>
@@ -328,41 +645,49 @@ function FolderCard({ folder, user, onAddPhotos, onDeletePhoto, onDelete, onRena
               )}
 
               {/* Photo grid */}
-              {folder.photos.length > 0 && (
+              {photos.length > 0 && (
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2">
                   <AnimatePresence>
-                    {folder.photos.map((ph) => (
-                      <motion.div
-                        key={ph.id}
-                        layout
-                        initial={{ opacity: 0, scale: 0.8 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={{ opacity: 0, scale: 0.8 }}
-                        className="group relative aspect-square rounded-lg overflow-hidden bg-charcoal/50"
-                      >
-                        <img src={ph.url} alt={ph.name} className="w-full h-full object-cover" />
-                        <div className={`absolute top-1 left-1 flex items-center justify-center transition-all ${folder.coverImage === ph.url ? 'opacity-100 z-10' : 'opacity-0 group-hover:opacity-100 z-10'}`}>
-                          <button
-                            onClick={() => onSetCoverImage(folder.id, ph.url)}
-                            className={`flex items-center justify-center gap-1.5 px-2 py-1 rounded-full border backdrop-blur-md shadow-lg transition-all ${folder.coverImage === ph.url ? 'bg-gold border-gold text-black shadow-gold/20' : 'bg-black/60 border-white/20 text-white hover:bg-black/80 hover:border-gold hover:text-gold'}`}
-                            title={folder.coverImage === ph.url ? "Current Cover Image" : "Set as Cover"}
-                          >
-                            <Star className={`w-3.5 h-3.5 ${folder.coverImage === ph.url ? 'fill-black' : ''}`} />
-                            {(folder.coverImage || user?.profileImage) && <span className="text-[9px] font-bold uppercase tracking-wider pr-0.5">Cover</span>}
-                          </button>
-                        </div>
-                        <div className="absolute top-1 right-1 opacity-100 transition-opacity flex items-center justify-center">
-                          <button
-                            onClick={() => onDeletePhoto(folder.id, ph.id)}
-                            className="w-6 h-6 rounded-full bg-black/60 border border-white/10 flex items-center justify-center hover:bg-red-500/80"
-                          >
-                            <X className="w-3 h-3 text-white" />
-                          </button>
-                        </div>
-                      </motion.div>
-                    ))}
+                    {photos.slice(0, visibleCount).map((ph) => {
+                      const phSelected = isPhotoSelectedForEvent(ph, event);
+                      return (
+                        <motion.div
+                          key={ph.id}
+                          layout
+                          initial={{ opacity: 0, scale: 0.8 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          exit={{ opacity: 0, scale: 0.8 }}
+                          className={`group relative aspect-square rounded-lg overflow-hidden bg-charcoal/50 ${
+                            phSelected ? 'ring-2 ring-gold' : ''
+                          }`}
+                        >
+                          <img src={ph.url} alt={ph.name || ph.filename || ph.id} loading="lazy" className="w-full h-full object-cover" />
+                          <div className={`absolute top-1 left-1 flex items-center justify-center transition-all ${folder.coverImage === ph.url ? 'opacity-100 z-10' : 'opacity-0 group-hover:opacity-100 z-10'}`}>
+                            <button
+                              onClick={() => onSetCoverImage(folder.id, ph.url)}
+                              className={`flex items-center justify-center gap-1.5 px-2 py-1 rounded-full border backdrop-blur-md shadow-lg transition-all ${folder.coverImage === ph.url ? 'bg-gold border-gold text-black shadow-gold/20' : 'bg-black/60 border-white/20 text-white hover:bg-black/80 hover:border-gold hover:text-gold'}`}
+                              title={folder.coverImage === ph.url ? "Current Cover Image" : "Set as Cover"}
+                            >
+                              <Star className={`w-3.5 h-3.5 ${folder.coverImage === ph.url ? 'fill-black' : ''}`} />
+                              {(folder.coverImage || user?.profileImage) && <span className="text-[9px] font-bold uppercase tracking-wider pr-0.5">Cover</span>}
+                            </button>
+                          </div>
+                          <div className="absolute top-1 right-1 opacity-100 transition-opacity flex items-center justify-center">
+                            <button
+                              onClick={() => onDeletePhoto(folder.id, ph.id)}
+                              className="w-6 h-6 rounded-full bg-black/60 border border-white/10 flex items-center justify-center hover:bg-red-500/80"
+                            >
+                              <X className="w-3 h-3 text-white" />
+                            </button>
+                          </div>
+                        </motion.div>
+                      );
+                    })}
                   </AnimatePresence>
                 </div>
+              )}
+              {expanded && visibleCount < photos.length && (
+                <div ref={observerRef} className="w-full h-4 mt-2" />
               )}
             </div>
           </motion.div>
@@ -374,51 +699,39 @@ function FolderCard({ folder, user, onAddPhotos, onDeletePhoto, onDelete, onRena
 
 // ── Event Detail ───────────────────────────────────────────────────────────────
 function EventDetail({
-  event, user, eventFolders,
+  event, user, eventFolders, highlightedFolderId, onFocusFolder,
   onBack, onUpdateEvent, onAddFolder, onDeleteFolder, onRenameFolder,
   onAddPhotosToFolder, onDeletePhotoFromFolder, onSetFolderCoverImage,
+  onAcknowledgeFolder,
 }) {
   const [newFolderName, setNewFolderName]   = useState('');
   const [addingFolder, setAddingFolder]     = useState(false);
   const [copied, setCopied]                 = useState(false);
   const [deleteTarget, setDeleteTarget]     = useState(null);
   const [downloadingZip, setDownloadingZip] = useState(false);
+  const [downloadingSavedZip, setDownloadingSavedZip] = useState(false);
   const [showUnlockModal, setShowUnlockModal] = useState(false);
 
-  const selectedPhotos = eventFolders.flatMap(f => f.photos || []).filter(p => p.is_selected);
+  const selectedPhotos = eventFolders.flatMap((f) => f.photos || []).filter((p) => isPhotoSelectedForEvent(p, event));
+  const folderProgressEntries = Object.entries(event?.folderProgress || {});
+  const hasSavedFoldersBanner = folderProgressEntries.length > 0;
+  const savedFoldersList = eventFolders.filter((f) => event?.folderProgress?.[String(f.id)]?.status === 'saved');
+  const savedFoldersTotalSelected = savedFoldersList.reduce(
+    (sum, f) => sum + (f.photos || []).filter((p) => isPhotoSelectedForEvent(p, event)).length,
+    0
+  );
 
   const handleDownloadZip = async () => {
-    // Collect all selected photos with their folder names
-    const selectedPhotosWithFolder = eventFolders.flatMap(f => 
-      (f.photos || [])
-        .filter(p => p.is_selected)
-        .map(p => ({ ...p, folderName: f.name }))
-    );
-
-    if (selectedPhotosWithFolder.length === 0) return;
+    if (selectedPhotos.length === 0) return;
     setDownloadingZip(true);
-    
+
     try {
-      const zip = new JSZip();
-      const safeName = event.eventName.replace(/[^a-zA-Z0-9]/g, '_');
-      const rootFolder = zip.folder(`${safeName}_Selections`);
-      
-      selectedPhotosWithFolder.forEach((photo) => {
-        const subFolder = rootFolder.folder(photo.folderName || 'Other');
-        
-        let fileName = photo.name || photo.id;
-        if (photo.comment && photo.comment.trim() !== '') {
-          const safeComment = photo.comment.replace(/[^a-zA-Z0-9 _-]/g, '').trim();
-          if (safeComment) fileName = `(${safeComment}) ${fileName}`;
-        }
-        
-        // Add an EMPTY 0-byte file instead of downloading the real image!
-        // This gives the Admin the exact filenames they need instantly with 0 bandwidth cost.
-        subFolder.file(fileName, new Blob([]));
+      await exportFoldersZip({
+        event,
+        foldersToZip: eventFolders,
+        zipSuffix: 'Selections',
+        dialogTitle: 'Save Selections Zip',
       });
-      
-      const content = await zip.generateAsync({ type: 'blob' });
-      await saveFileHelper(content, `${safeName}_Selections.zip`, 'Save Selections Zip');
     } catch (err) {
       console.error("Zip generation failed:", err);
       alert("Failed to create zip file.");
@@ -426,7 +739,46 @@ function EventDetail({
       setDownloadingZip(false);
     }
   };
-  const baseUrl = import.meta.env.VITE_WEBSITE_URL || 'https://yogidigitalstudio.in';
+
+  const handleDownloadSavedFoldersZip = async () => {
+    if (savedFoldersList.length === 0 || downloadingSavedZip) return;
+    setDownloadingSavedZip(true);
+
+    try {
+      await exportFoldersZip({
+        event,
+        foldersToZip: savedFoldersList,
+        zipSuffix: 'Saved_Folders',
+        dialogTitle: 'Save Saved Folders Zip',
+      });
+
+      await Promise.all(
+        savedFoldersList.map(async (f) => {
+          try {
+            const ackRes = await acknowledgeFolderDownload(
+              event.id,
+              f.id,
+              event.customerPhone || user?.phone || ''
+            );
+            onAcknowledgeFolder?.(
+              event.id,
+              f.id,
+              ackRes?.folderProgressEntry || ackRes?.folderProgress || { adminDownloadedAt: ackRes?.adminDownloadedAt }
+            );
+          } catch (ackErr) {
+            console.error('Failed to acknowledge folder:', f.id, ackErr);
+          }
+        })
+      );
+    } catch (err) {
+      console.error('Saved folders zip generation failed:', err);
+      alert('Failed to create saved folders zip file.');
+    } finally {
+      setDownloadingSavedZip(false);
+    }
+  };
+
+  const baseUrl = import.meta.env.VITE_WEBSITE_URL || 'https://www.yogidigitalstudio.in';
   const url = `${baseUrl}/client/photoselection/${event.id}`;
 
   const handleDownloadQR = () => {
@@ -434,35 +786,30 @@ function EventDetail({
     if (!svg) return;
     const svgData = new XMLSerializer().serializeToString(svg);
     const blob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    
+    const blobUrl = URL.createObjectURL(blob);
+
     const img = new Image();
     img.onload = () => {
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
-      
-      // Scale up for better quality
+
       const scale = 4;
-      // react-qr-code sets width and height attributes based on the size prop
       const baseWidth = svg.clientWidth || svg.getAttribute("width") || 96;
       const baseHeight = svg.clientHeight || svg.getAttribute("height") || 96;
-      
+
       canvas.width = baseWidth * scale;
       canvas.height = baseHeight * scale;
-      
-      // Draw white background
+
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      
-      // Draw SVG
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      URL.revokeObjectURL(url);
-      
+      URL.revokeObjectURL(blobUrl);
+
       canvas.toBlob((pngBlob) => {
         saveFileHelper(pngBlob, `${event.eventName}_Access_Pass.png`, 'Save Access Pass');
       }, "image/png");
     };
-    img.src = url;
+    img.src = blobUrl;
   };
 
   const handleCopy = () => {
@@ -498,6 +845,9 @@ function EventDetail({
     setNewFolderName('');
     setAddingFolder(false);
   };
+
+  const liveSelectedCount = Math.max(selectedPhotos.length, event.selectedPhotoIds?.length || 0);
+  const liveRejectedCount = event.rejectedPhotoIds?.length || 0;
 
   return (
     <motion.div
@@ -558,13 +908,44 @@ function EventDetail({
         </div>
       </div>
 
+      {/* Live Progress Bar */}
+      {(liveSelectedCount > 0 || liveRejectedCount > 0 || hasSavedFoldersBanner) && (
+        <div className="glass rounded-2xl p-4 sm:p-5 mb-6 border border-white/[0.05] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 mb-1">
+              <CheckSquare className="w-4 h-4 text-gold" />
+              <h3 className="font-serif text-lg text-white font-light">Live Progress</h3>
+            </div>
+            <p className="text-silver/50 text-xs">Client's selections are saved automatically</p>
+          </div>
+          <div className="flex flex-wrap gap-3">
+            {eventFolders.length > 0 && (
+              <div className="text-center bg-emerald-500/10 border border-emerald-500/20 rounded-xl px-4 py-2 min-w-[90px]">
+                <p className="text-emerald-400 font-medium text-lg">
+                  {savedFoldersList.length} / {eventFolders.length}
+                </p>
+                <p className="text-[10px] uppercase tracking-wider text-emerald-400/60">Folders Saved</p>
+              </div>
+            )}
+            <div className="text-center bg-green-500/10 border border-green-500/20 rounded-xl px-4 py-2 min-w-[80px]">
+              <p className="text-green-400 font-medium text-lg">{liveSelectedCount}</p>
+              <p className="text-[10px] uppercase tracking-wider text-green-400/50">Selected</p>
+            </div>
+            <div className="text-center bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-2 min-w-[80px]">
+              <p className="text-red-400 font-medium text-lg">{liveRejectedCount}</p>
+              <p className="text-[10px] uppercase tracking-wider text-red-400/50">Rejected</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Access Pass + Share row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
         {/* QR + link */}
         <div className="glass rounded-2xl p-5 border border-white/[0.05]">
           <div className="flex items-center justify-between mb-4">
             <p className="text-gold/70 text-[10px] tracking-[0.3em] uppercase">Access Pass</p>
-            <button 
+            <button
               onClick={handleDownloadQR}
               className="flex items-center gap-1 text-[10px] tracking-wider uppercase text-silver/50 hover:text-white transition-colors"
             >
@@ -619,6 +1000,72 @@ function EventDetail({
           </div>
         </div>
       </div>
+
+      {/* Saved Folders Ready Banner (shown whenever any folder has been saved, even before global Finalise) */}
+      <AnimatePresence>
+        {hasSavedFoldersBanner && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            className="overflow-hidden mb-6"
+          >
+            <div className="glass-strong rounded-2xl p-5 sm:p-6 border border-emerald-500/30 bg-emerald-500/[0.04] relative overflow-hidden">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 mb-1">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                    <h3 className="font-serif text-xl text-white font-light">Saved Folders Ready</h3>
+                  </div>
+                  <p className="text-silver/60 text-sm">
+                    <strong className="text-emerald-400">{savedFoldersList.length || folderProgressEntries.length}</strong> of{' '}
+                    {eventFolders.length || folderProgressEntries.length} folders saved by client ({savedFoldersTotalSelected} selected photos)
+                  </p>
+                  <div className="flex flex-wrap gap-2 mt-3">
+                    {folderProgressEntries.map(([fid, fp]) => {
+                      const matchedFolder = eventFolders.find((f) => String(f.id) === String(fid));
+                      const label = matchedFolder?.name || fp?.folderName || `Folder ${fid}`;
+                      const isNewOrUpdated =
+                        fp?.status === 'saved' &&
+                        (!fp.adminDownloadedAt || (fp.savedAt && fp.savedAt > fp.adminDownloadedAt));
+                      return (
+                        <button
+                          key={fid}
+                          type="button"
+                          onClick={() => onFocusFolder?.(fid)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-black/40 border border-emerald-500/25 text-emerald-300 hover:border-gold/50 hover:text-gold transition-colors"
+                        >
+                          <span>{label}</span>
+                          {isNewOrUpdated && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-black text-[9px] font-bold uppercase">
+                              {!fp.adminDownloadedAt ? 'New' : 'Updated'}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleDownloadSavedFoldersZip}
+                    disabled={downloadingSavedZip || savedFoldersList.length === 0}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 text-sm font-medium transition-all border border-emerald-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {downloadingSavedZip ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                    {downloadingSavedZip ? 'Packaging Zip...' : 'Download Saved (.zip)'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Review Selections (Only if Awaiting Approval) */}
       <AnimatePresence>
@@ -745,11 +1192,14 @@ function EventDetail({
                 key={folder.id}
                 folder={folder}
                 user={user}
+                event={event}
+                isHighlighted={Boolean(highlightedFolderId && String(highlightedFolderId) === String(folder.id))}
                 onAddPhotos={onAddPhotosToFolder}
                 onDeletePhoto={onDeletePhotoFromFolder}
                 onDelete={(id) => setDeleteTarget({ type: 'folder', id })}
                 onRename={onRenameFolder}
                 onSetCoverImage={onSetFolderCoverImage}
+                onAcknowledgeFolder={onAcknowledgeFolder}
               />
             ))}
           </AnimatePresence>
@@ -822,9 +1272,9 @@ function EventDetail({
                   Cancel
                 </button>
                 <button
-                  onClick={() => { 
-                    onUpdateEvent(event.id, { status: 'selection_in_progress' }); 
-                    setShowUnlockModal(false); 
+                  onClick={() => {
+                    onUpdateEvent(event.id, { status: 'selection_in_progress' });
+                    setShowUnlockModal(false);
                   }}
                   className="flex-1 py-2.5 rounded-xl bg-red-500/80 hover:bg-red-500 text-white font-medium transition-colors"
                 >
@@ -841,37 +1291,68 @@ function EventDetail({
 
 // ── User Detail ────────────────────────────────────────────────────────────────
 function UserDetail({
-  user, userEvents, folders, initialEventId, clearInitialEventId,
+  user, userEvents, folders, initialEventId, highlightedFolderId, onFocusFolder,
   onBack, onAddEvent, onDeleteEvent, onUpdateEvent,
   onAddFolder, onDeleteFolder, onRenameFolder,
   onAddPhotosToFolder, onDeletePhotoFromFolder, onSetFolderCoverImage,
-  onDeleteUser,
+  onDeleteUser, onAcknowledgeFolder, onRefreshData,
 }) {
   const [showCreateEvent, setShowCreateEvent] = useState(false);
-  const [selectedEvent, setSelectedEvent]     = useState(null);
+  const [selectedEventId, setSelectedEventId] = useState(initialEventId || null);
+  const [prevInitialEventId, setPrevInitialEventId] = useState(initialEventId);
+  if (initialEventId !== prevInitialEventId) {
+    setPrevInitialEventId(initialEventId);
+    setSelectedEventId(initialEventId || null);
+  }
   const [deleteTarget, setDeleteTarget]       = useState(null);
+  const [editPhoneTarget, setEditPhoneTarget] = useState(null);
+  const [newPhone, setNewPhone] = useState('');
+  const [editingPhoneStatus, setEditingPhoneStatus] = useState(null);
 
-  useEffect(() => {
-    if (initialEventId) {
-      const ev = userEvents.find((e) => e.id === initialEventId);
-      if (ev) setSelectedEvent(ev);
-      if (clearInitialEventId) clearInitialEventId();
+  const handleEditPhone = async () => {
+    if (!newPhone.trim() || newPhone === user.phone) return;
+    setEditingPhoneStatus('updating');
+    try {
+      const res = await adminFetch(`/admin/users/${encodeURIComponent(user.phone)}/phone`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPhone: newPhone.trim() }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || 'Update failed');
+      }
+      setEditingPhoneStatus('success');
+      onRefreshData?.();
+      setTimeout(() => {
+        setEditPhoneTarget(null);
+        setEditingPhoneStatus(null);
+        setNewPhone('');
+        alert('Phone number updated successfully!');
+      }, 600);
+    } catch (e) {
+      alert('Error updating phone: ' + e.message);
+      setEditingPhoneStatus(null);
     }
-  }, [initialEventId, userEvents, clearInitialEventId]);
+  };
+
+  const selectedEvent = selectedEventId
+    ? userEvents.find((e) => String(e.id) === String(selectedEventId)) || null
+    : null;
 
   if (selectedEvent) {
-    const eventFolders = folders.filter((f) => f.eventId === selectedEvent.id);
-    // Find the latest version of the event from parent
-    const liveEvent = userEvents.find((e) => e.id === selectedEvent.id) ?? selectedEvent;
+    const eventFolders = folders.filter((f) => String(f.eventId) === String(selectedEvent.id));
     return (
       <ErrorBoundary>
         <EventDetail
-          event={liveEvent}
+          event={selectedEvent}
           user={user}
           eventFolders={eventFolders}
+          highlightedFolderId={highlightedFolderId}
+          onFocusFolder={onFocusFolder}
           onBack={(target) => {
-            if (target === 'list') { setSelectedEvent(null); onBack(); }
-            else setSelectedEvent(null);
+            setSelectedEventId(null);
+            onBack(target);
           }}
           onUpdateEvent={onUpdateEvent}
           onAddFolder={onAddFolder}
@@ -880,6 +1361,7 @@ function UserDetail({
           onAddPhotosToFolder={onAddPhotosToFolder}
           onDeletePhotoFromFolder={onDeletePhotoFromFolder}
           onSetFolderCoverImage={onSetFolderCoverImage}
+          onAcknowledgeFolder={onAcknowledgeFolder}
         />
       </ErrorBoundary>
     );
@@ -895,7 +1377,7 @@ function UserDetail({
     >
       <Breadcrumb
         crumbs={[
-          { label: 'Users', onClick: onBack },
+          { label: 'Users', onClick: () => onBack('list') },
           { label: user.name },
         ]}
       />
@@ -906,7 +1388,7 @@ function UserDetail({
           {(() => {
             let coverImg = null;
             for (const ev of userEvents) {
-              const evFolders = folders.filter(f => f.eventId === ev.id);
+              const evFolders = folders.filter(f => String(f.eventId) === String(ev.id));
               for (const f of evFolders) {
                 if (f.coverImage) { coverImg = f.coverImage; break; }
                 if (!coverImg && f.photos?.[0]?.url) { coverImg = f.photos[0].url; }
@@ -925,8 +1407,19 @@ function UserDetail({
             <p className="text-white font-medium text-lg">{user.name}</p>
             <p className="text-silver/50 text-sm flex items-center gap-1.5 mt-0.5">
               <Phone className="w-3.5 h-3.5" />{user.phone}
+              <button
+                onClick={() => { setEditPhoneTarget(user.phone); setNewPhone(user.phone); }}
+                className="ml-2 text-silver/40 hover:text-gold transition-colors p-1"
+                title="Edit Phone Number"
+              >
+                <Edit2 className="w-3.5 h-3.5" />
+              </button>
             </p>
-            <p className="text-silver/30 text-xs mt-1">Client since {new Date(user.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</p>
+            {user.createdAt && (
+              <p className="text-silver/30 text-xs mt-1">
+                Client since {new Date(user.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}
+              </p>
+            )}
           </div>
         </div>
         <button
@@ -975,9 +1468,11 @@ function UserDetail({
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           <AnimatePresence>
             {userEvents.map((ev) => {
-              const folderCount = folders.filter((f) => f.eventId === ev.id).length;
-              const photoCount  = folders.filter((f) => f.eventId === ev.id)
-                .reduce((s, f) => s + f.photos.length, 0);
+              const evFolders = folders.filter((f) => String(f.eventId) === String(ev.id));
+              const folderCount = evFolders.length;
+              const photoCount  = evFolders.reduce((s, f) => s + (f.photos?.length || 0), 0);
+              const savedFoldersCount = Object.values(ev.folderProgress || {}).filter((fp) => fp?.status === 'saved').length;
+
               return (
                 <motion.div
                   key={ev.id}
@@ -986,7 +1481,7 @@ function UserDetail({
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.9 }}
                   className="glass rounded-2xl p-5 border border-white/[0.05] hover:border-gold/20 transition-all cursor-pointer group"
-                  onClick={() => setSelectedEvent(ev)}
+                  onClick={() => setSelectedEventId(ev.id)}
                 >
                   <div className="flex items-start justify-between mb-3">
                     <div className="w-10 h-10 rounded-xl bg-gold/10 border border-gold/15 flex items-center justify-center">
@@ -1016,6 +1511,18 @@ function UserDetail({
                     <StatusBadge status={ev.status} />
                   </div>
 
+                  {(ev.selectedPhotoIds?.length > 0 || ev.rejectedPhotoIds?.length > 0 || savedFoldersCount > 0) && (
+                    <div className="mt-3 text-[10px] bg-white/[0.02] border border-white/5 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-green-400/80 font-medium">{ev.selectedPhotoIds?.length || 0} Selected</span>
+                      {savedFoldersCount > 0 && (
+                        <span className="text-emerald-300 font-medium">
+                          {savedFoldersCount}/{folderCount || savedFoldersCount} Saved
+                        </span>
+                      )}
+                      <span className="text-red-400/80 font-medium">{ev.rejectedPhotoIds?.length || 0} Rejected</span>
+                    </div>
+                  )}
+
                   <div className="mt-3 flex items-center justify-end text-gold/50 group-hover:text-gold transition-colors text-xs">
                     View <ChevronRight className="w-3.5 h-3.5 ml-1" />
                   </div>
@@ -1026,7 +1533,7 @@ function UserDetail({
         </div>
       )}
 
-      {/* Delete modals */}
+      {/* Delete & Edit Phone modals */}
       <AnimatePresence>
         {deleteTarget && (
           <motion.div
@@ -1057,13 +1564,59 @@ function UserDetail({
                 </button>
                 <button
                   onClick={() => {
-                    if (deleteTarget.type === 'user') { onBack(); onDeleteUser(user.id); }
+                    if (deleteTarget.type === 'user') { onBack('list'); onDeleteUser(user.id); }
                     else onDeleteEvent(deleteTarget.id);
                     setDeleteTarget(null);
                   }}
                   className="flex-1 py-2.5 rounded-xl bg-red-500/80 hover:bg-red-500 text-white text-sm font-medium transition-colors"
                 >
                   Delete
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+
+        {editPhoneTarget && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-md"
+          >
+            <motion.div
+              initial={{ scale: 0.95, y: 20 }}
+              animate={{ scale: 1, y: 0 }}
+              className="glass w-full max-w-sm rounded-[2rem] p-6 md:p-8 border border-white/10 shadow-2xl relative"
+            >
+              <h3 className="text-xl font-serif text-white mb-2">Edit Phone Number</h3>
+              <p className="text-silver/50 text-sm mb-6">Changing this will migrate all events and selections to the new number.</p>
+
+              <div className="mb-6">
+                <label className="block text-[10px] tracking-[0.2em] uppercase text-silver/40 mb-2 ml-1">New Phone Number</label>
+                <input
+                  type="text"
+                  value={newPhone}
+                  onChange={(e) => setNewPhone(e.target.value)}
+                  placeholder="+91..."
+                  className="w-full bg-charcoal/40 border border-white/8 rounded-xl py-3 px-4 text-sm text-white focus:outline-none focus:border-gold/40 transition-colors"
+                />
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  onClick={() => setEditPhoneTarget(null)}
+                  disabled={editingPhoneStatus === 'updating'}
+                  className="flex-1 py-3 rounded-xl border border-white/10 text-silver/60 hover:text-white transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleEditPhone}
+                  disabled={editingPhoneStatus === 'updating' || !newPhone.trim() || newPhone === user.phone}
+                  className="flex-1 py-3 rounded-xl bg-gold/10 text-gold hover:bg-gold/20 transition-colors border border-gold/20 flex items-center justify-center"
+                >
+                  {editingPhoneStatus === 'updating' ? <RefreshCw className="w-4 h-4 animate-spin" /> : 'Update Number'}
                 </button>
               </div>
             </motion.div>
@@ -1080,51 +1633,54 @@ export default function UserManagement({
   onDeleteUser, onAddEvent, onDeleteEvent, onUpdateEvent,
   onAddFolder, onDeleteFolder, onRenameFolder,
   onAddPhotosToFolder, onDeletePhotoFromFolder, onSetFolderCoverImage,
+  onAcknowledgeFolder, onRefreshData,
 }) {
   const { eventId, userId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
-  const [search, setSearch]           = useState('');
-  const [selectedUser, setSelectedUser] = useState(null);
-  const [initialEventId, setInitialEventId] = useState(null);
+  const [search, setSearch] = useState('');
+  const highlightedFolderId = searchParams.get('folderId');
 
-  useEffect(() => {
-    if (eventId) {
-      const ev = events.find(e => String(e.id) === String(eventId));
-      if (ev) {
-        const u = users.find(u => u.phone === ev.customerPhone);
-        if (u) {
-          setSelectedUser(u);
-          setInitialEventId(ev.id);
-        }
-      }
-    } else if (userId) {
-      const u = users.find(u => String(u.id) === String(userId));
-      if (u) {
-        setSelectedUser(u);
-        setInitialEventId(null);
-      } else {
-        setSelectedUser(null);
-        setInitialEventId(null);
-      }
-    } else {
-      setSelectedUser(null);
-      setInitialEventId(null);
+  let selectedUser = null;
+  let initialEventId = null;
+
+  if (eventId) {
+    const ev = events.find((e) => String(e.id) === String(eventId));
+    if (ev) {
+      selectedUser = users.find((usr) => usr.phone === ev.customerPhone) || {
+        id: ev.customerPhone,
+        name: ev.customerName || 'Client',
+        phone: ev.customerPhone,
+        createdAt: ev.createdAt,
+        status: 'active',
+      };
+      initialEventId = ev.id;
     }
-  }, [eventId, userId, events, users]);
+  } else if (userId) {
+    selectedUser = users.find((usr) => String(usr.id) === String(userId)) || null;
+  }
+
+  const handleFocusFolder = (fid) => {
+    setSearchParams({ folderId: String(fid) }, { replace: true });
+  };
 
   if (selectedUser) {
     const userEvents = events.filter((e) => e.customerPhone === selectedUser.phone);
-    // Keep selectedUser in sync if parent re-renders
-    const liveUser = users.find((u) => u.id === selectedUser.id);
-    if (!liveUser) { setSelectedUser(null); return null; }
     return (
       <UserDetail
-        user={liveUser}
+        user={selectedUser}
         userEvents={userEvents}
         folders={folders}
         initialEventId={initialEventId}
-        clearInitialEventId={() => {}}
-        onBack={() => navigate('/admin/users')}
+        highlightedFolderId={highlightedFolderId}
+        onFocusFolder={handleFocusFolder}
+        onBack={(target) => {
+          if (target === 'user' && eventId && selectedUser?.id) {
+            navigate(`/admin/users/${selectedUser.id}`);
+          } else {
+            navigate('/admin/users');
+          }
+        }}
         onAddEvent={onAddEvent}
         onDeleteEvent={onDeleteEvent}
         onUpdateEvent={onUpdateEvent}
@@ -1134,7 +1690,9 @@ export default function UserManagement({
         onAddPhotosToFolder={onAddPhotosToFolder}
         onDeletePhotoFromFolder={onDeletePhotoFromFolder}
         onSetFolderCoverImage={onSetFolderCoverImage}
-        onDeleteUser={(id) => { onDeleteUser(id); setSelectedUser(null); }}
+        onDeleteUser={(id) => { onDeleteUser(id); navigate('/admin/users'); }}
+        onAcknowledgeFolder={onAcknowledgeFolder}
+        onRefreshData={onRefreshData}
       />
     );
   }
@@ -1201,7 +1759,7 @@ export default function UserManagement({
                   let coverImg = null;
                   const uEvents = events.filter(e => e.customerPhone === user.phone);
                   for (const ev of uEvents) {
-                    const evFolders = folders.filter(f => f.eventId === ev.id);
+                    const evFolders = folders.filter(f => String(f.eventId) === String(ev.id));
                     for (const f of evFolders) {
                       if (f.coverImage) { coverImg = f.coverImage; break; }
                       if (!coverImg && f.photos?.[0]?.url) { coverImg = f.photos[0].url; }

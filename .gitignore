@@ -37,3 +37,7 @@ build/
 .npm/
 
 # Capacitor (Root level just in case, though inner gitignores handle the rest)
+
+# Firebase Admin SDK service accounts (must never be committed)
+*firebase-adminsdk*.json
+

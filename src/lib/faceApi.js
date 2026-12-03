@@ -29,24 +29,48 @@ const config = {
 let human = null;
 let liveHuman = null;
 
+let initPromise = null;
+let liveInitPromise = null;
+
 /**
  * Initializes the AI engine and loads the WebGL models.
+ * Uses a promise lock to prevent race conditions during bulk uploads
+ * while preserving load/warmup timeouts for mobile reliability.
  */
 export const initializeFaceApi = async () => {
   if (human) return;
-  try {
-    human = new Human(config);
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('AI Model download timed out. Check network connection or retry.')), 12000)
-    );
-    await Promise.race([human.load(), timeoutPromise]); // Fetch models with timeout
-    await Promise.race([human.warmup(), timeoutPromise]); // Warmup GPU with timeout
-    console.log('Human AI (Admin) initialized successfully.');
-  } catch (error) {
-    human = null;
-    console.error('Error initializing Human AI:', error);
-    throw error;
-  }
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    let timerId;
+    try {
+      const h = new Human(config);
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error('AI Model download timed out. Check network connection or retry.')),
+          12000
+        );
+      });
+      await Promise.race([
+        (async () => {
+          await h.load();
+          await h.warmup();
+        })(),
+        timeoutPromise
+      ]);
+      human = h;
+      console.log('Human AI (Admin) initialized successfully.');
+    } catch (error) {
+      human = null;
+      initPromise = null;
+      console.error('Error initializing Human AI:', error);
+      throw error;
+    } finally {
+      if (timerId) clearTimeout(timerId);
+    }
+  })();
+
+  return initPromise;
 };
 
 /**
@@ -85,23 +109,36 @@ export const extractSingleFace = async (input) => {
  */
 export const initializeLiveFaceApi = async () => {
   if (liveHuman) return;
+  if (liveInitPromise) return liveInitPromise;
 
-  try {
-    // Clone config but optimize for single face speed
-    const liveConfig = JSON.parse(JSON.stringify(config));
-    liveConfig.face.detector.maxDetected = 1;
-    
-    liveHuman = new Human(liveConfig);
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Live AI Model download timed out.')), 10000)
-    );
-    await Promise.race([liveHuman.load(), timeoutPromise]);
-    console.log('Live Human AI initialized successfully.');
-  } catch (error) {
-    liveHuman = null;
-    console.error('Error initializing Live Human AI:', error);
-    throw error;
-  }
+  liveInitPromise = (async () => {
+    let timerId;
+    try {
+      // Clone config but optimize for single face speed
+      const liveConfig = JSON.parse(JSON.stringify(config));
+      liveConfig.face.detector.maxDetected = 1;
+
+      const h = new Human(liveConfig);
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error('Live AI Model download timed out.')),
+          10000
+        );
+      });
+      await Promise.race([h.load(), timeoutPromise]);
+      liveHuman = h;
+      console.log('Live Human AI initialized successfully.');
+    } catch (error) {
+      liveHuman = null;
+      liveInitPromise = null;
+      console.error('Error initializing Live Human AI:', error);
+      throw error;
+    } finally {
+      if (timerId) clearTimeout(timerId);
+    }
+  })();
+
+  return liveInitPromise;
 };
 
 /**

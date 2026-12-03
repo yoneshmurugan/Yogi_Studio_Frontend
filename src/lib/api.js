@@ -68,7 +68,7 @@ export const customerFetch = async (path, options = {}, explicitToken = null) =>
     throw err;
   }
 
-  let data = {};
+  let data;
   try {
     data = await res.json();
   } catch {
@@ -193,3 +193,86 @@ export const adminFetch = async (path, options = {}) => {
 
   return response;
 };
+
+/**
+ * Safely parses JSON from an adminFetch Response and throws on non-OK HTTP status.
+ */
+const parseAdminJson = async (response, fallbackMessage = 'Request failed') => {
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    if (!response.ok) {
+      const err = new Error(fallbackMessage);
+      err.status = response.status;
+      throw err;
+    }
+    return {};
+  }
+
+  if (!response.ok) {
+    const err = new Error(data.error || fallbackMessage);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+};
+
+/**
+ * Atomically persists selection progress for an event and marks a folder as saved,
+ * creating an in-app notification for the Studio Admin Portal.
+ */
+export const saveFolderProgress = async (eventId, folderId, payload, explicitToken = null) => {
+  return customerFetch(
+    `/customer/events/${encodeURIComponent(eventId)}/folders/${encodeURIComponent(folderId)}/save`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    explicitToken
+  );
+};
+
+/**
+ * Fetches recent in-app admin notifications along with unread count.
+ */
+export const getAdminNotifications = async () => {
+  const res = await adminFetch('/admin/notifications');
+  return parseAdminJson(res, 'Failed to fetch notifications');
+};
+
+/**
+ * Marks a single admin notification as read.
+ */
+export const markAdminNotificationRead = async (notifId) => {
+  const res = await adminFetch(`/admin/notifications/${encodeURIComponent(notifId)}/read`, {
+    method: 'PATCH',
+  });
+  return parseAdminJson(res, 'Failed to mark notification as read');
+};
+
+/**
+ * Marks all admin notifications as read.
+ */
+export const markAllAdminNotificationsRead = async () => {
+  const res = await adminFetch('/admin/notifications/read-all', {
+    method: 'POST',
+  });
+  return parseAdminJson(res, 'Failed to mark all notifications as read');
+};
+
+/**
+ * Records that the studio admin has downloaded/acknowledged a client-saved folder.
+ */
+export const acknowledgeFolderDownload = async (eventId, folderId, phone) => {
+  const res = await adminFetch(
+    `/admin/events/${encodeURIComponent(eventId)}/folders/${encodeURIComponent(folderId)}/acknowledge?phone=${encodeURIComponent(phone || '')}`,
+    {
+      method: 'PATCH',
+    }
+  );
+  return parseAdminJson(res, 'Failed to acknowledge folder download');
+};
+

@@ -1,30 +1,68 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence, useMotionValue, useTransform } from 'framer-motion';
-import { Camera as CameraIcon, Loader2, ArrowLeft, Image as ImageIcon, Search, Download, CheckCircle2, X, Sparkles, Heart, Shield, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import {
+  Camera as CameraIcon,
+  Loader2,
+  ArrowLeft,
+  Image as ImageIcon,
+  Search,
+  Download,
+  CheckCircle2,
+  X,
+  Sparkles,
+  Heart,
+  Shield,
+  ChevronLeft,
+  ChevronRight,
+  Trash2,
+  Bell,
+  RefreshCw,
+  AlertTriangle,
+} from 'lucide-react';
+import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
 import { extractSingleFace, detectLiveFaceBox } from '../../lib/faceApi';
 import { ref, getDownloadURL } from 'firebase/storage';
 import { storage } from '../../lib/firebase';
 import { saveAs } from 'file-saver';
+import JSZip from 'jszip';
 import { saveMultipleFilesHelper, saveFileHelper } from '../../lib/nativeSave';
 import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
 import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { Camera, CameraResultType, CameraSource, CameraDirection } from '@capacitor/camera';
+import { matchAiFaces } from '../../lib/apiAi';
+import {
+  loadActiveSession,
+  saveActiveSession,
+  cacheMatchedPhotos,
+  resolveCachedPhotoUrls,
+  removeCachedPhoto,
+  revokeCachedObjectUrls,
+  clearActiveSession,
+} from '../../lib/faceSession';
+import {
+  registerAiEventPush,
+  addAiPushForegroundListener,
+} from '../../lib/pushNotifications';
 import watermarkLogo from '../../assets/Logodownlaod.png';
 
 /* ═══════════════════════════════════════════════════════════
    VISUAL COMPONENTS
    ═══════════════════════════════════════════════════════════ */
 
-// Orbital ring that spins around the hero icon
 function OrbitalRing({ radius, duration, delay, dotSize = 4, color = 'gold' }) {
   return (
     <motion.div
       animate={{ rotate: 360 }}
       transition={{ duration, repeat: Infinity, ease: 'linear', delay }}
       className="absolute inset-0 pointer-events-none"
-      style={{ width: radius * 2, height: radius * 2, left: `calc(50% - ${radius}px)`, top: `calc(50% - ${radius}px)` }}
+      style={{
+        width: radius * 2,
+        height: radius * 2,
+        left: `calc(50% - ${radius}px)`,
+        top: `calc(50% - ${radius}px)`,
+      }}
     >
       <div
         className="absolute rounded-full"
@@ -42,19 +80,6 @@ function OrbitalRing({ radius, duration, delay, dotSize = 4, color = 'gold' }) {
   );
 }
 
-// Noise texture SVG overlay
-function NoiseOverlay() {
-  return (
-    <svg className="fixed inset-0 w-full h-full pointer-events-none z-[1] opacity-[0.03]">
-      <filter id="noise">
-        <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="4" stitchTiles="stitch" />
-      </filter>
-      <rect width="100%" height="100%" filter="url(#noise)" />
-    </svg>
-  );
-}
-
-// 3D perspective card
 function TiltCard({ children, className, disabled }) {
   const x = useMotionValue(0);
   const y = useMotionValue(0);
@@ -67,7 +92,10 @@ function TiltCard({ children, className, disabled }) {
     x.set(e.clientX - rect.left - rect.width / 2);
     y.set(e.clientY - rect.top - rect.height / 2);
   };
-  const handleLeave = () => { x.set(0); y.set(0); };
+  const handleLeave = () => {
+    x.set(0);
+    y.set(0);
+  };
 
   return (
     <motion.div
@@ -81,7 +109,6 @@ function TiltCard({ children, className, disabled }) {
   );
 }
 
-// Animated scan line
 function ScanLine() {
   return (
     <motion.div
@@ -94,22 +121,172 @@ function ScanLine() {
 }
 
 /* ═══════════════════════════════════════════════════════════
+   FIREBASE INDEX & CONFIG RESOLUTION HELPERS
+   ═══════════════════════════════════════════════════════════ */
+
+function getStorageBucket() {
+  return (
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    storage.app?.options?.storageBucket ||
+    'yogistudio-2a41a.appspot.com'
+  );
+}
+
+function buildRestMediaUrl(bucket, storagePath) {
+  return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(storagePath)}?alt=media`;
+}
+
+function getTimeoutSignalPromise(ms = 3000) {
+  return new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms));
+}
+
+async function fetchManifestForCandidate(candidate, bucket) {
+  const path = `events/${candidate}/manifest.json`;
+  const directUrl = buildRestMediaUrl(bucket, path);
+
+  try {
+    const res = await fetch(`${directUrl}&cb=${Date.now()}`, { method: 'GET', cache: 'no-store' });
+    if (res.ok) {
+      const manifest = await res.json();
+      if (manifest && Array.isArray(manifest.batches)) {
+        return { type: 'manifest', url: directUrl, manifest, resolvedEventId: candidate };
+      }
+    }
+  } catch {
+    // Fall back to getDownloadURL below
+  }
+
+  const sdkUrl = await Promise.race([
+    getDownloadURL(ref(storage, path)),
+    getTimeoutSignalPromise(3000),
+  ]);
+  const separator = sdkUrl.includes('?') ? '&' : '?';
+  const sdkRes = await fetch(`${sdkUrl}${separator}cb=${Date.now()}`, { cache: 'no-store' });
+  if (!sdkRes.ok) {
+    throw new Error('manifest fetch failed');
+  }
+  const manifest = await sdkRes.json();
+  if (!manifest || !Array.isArray(manifest.batches)) {
+    throw new Error('invalid manifest');
+  }
+  return { type: 'manifest', url: sdkUrl, manifest, resolvedEventId: candidate };
+}
+
+async function fetchLegacyIndexForCandidate(candidate, bucket) {
+  const path = `events/${candidate}/face_index.json`;
+  const directUrl = buildRestMediaUrl(bucket, path);
+
+  try {
+    const headRes = await fetch(directUrl, { method: 'HEAD' });
+    if (headRes.ok) {
+      return { type: 'legacy', url: directUrl, manifest: null, resolvedEventId: candidate };
+    }
+  } catch {
+    // Fall back to getDownloadURL below
+  }
+
+  const sdkUrl = await Promise.race([
+    getDownloadURL(ref(storage, path)),
+    getTimeoutSignalPromise(3000),
+  ]);
+  return { type: 'legacy', url: sdkUrl, manifest: null, resolvedEventId: candidate };
+}
+
+async function resolveEventSource(rawId) {
+  const cleanId = rawId ? rawId.trim() : '';
+  if (!cleanId) {
+    throw new Error('Please enter an Event Code.');
+  }
+
+  const candidates = Array.from(new Set([cleanId, cleanId.toLowerCase(), cleanId.toUpperCase()]));
+  const bucket = getStorageBucket();
+
+  try {
+    return await Promise.any(candidates.map((c) => fetchManifestForCandidate(c, bucket)));
+  } catch {
+    // Fallback to legacy face_index.json
+  }
+
+  try {
+    return await Promise.any(candidates.map((c) => fetchLegacyIndexForCandidate(c, bucket)));
+  } catch {
+    throw new Error(`Event '${cleanId}' not found. Double-check your Event Code.`);
+  }
+}
+
+async function fetchEventAiConfig(resolvedEventId) {
+  if (!resolvedEventId) return { allowShowAll: false };
+  const bucket = getStorageBucket();
+  const path = `events/${resolvedEventId}/ai_config.json`;
+  const directUrl = buildRestMediaUrl(bucket, path);
+
+  try {
+    const res = await fetch(`${directUrl}&cb=${Date.now()}`, { method: 'GET', cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      return { allowShowAll: !!data?.allowShowAll };
+    }
+  } catch {
+    // Try SDK download URL fallback
+  }
+
+  try {
+    const sdkUrl = await Promise.race([
+      getDownloadURL(ref(storage, path)),
+      getTimeoutSignalPromise(2500),
+    ]);
+    const separator = sdkUrl.includes('?') ? '&' : '?';
+    const res = await fetch(`${sdkUrl}${separator}cb=${Date.now()}`, { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      return { allowShowAll: !!data?.allowShowAll };
+    }
+  } catch {
+    // Config is optional
+  }
+
+  return { allowShowAll: false };
+}
+
+/* ═══════════════════════════════════════════════════════════
    MAIN COMPONENT
    ═══════════════════════════════════════════════════════════ */
 export default function FaceSearch() {
   const navigate = useNavigate();
-  const [eventId, setEventId] = useState('');
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlEventId = (searchParams.get('eventId') || '').trim();
+
+  const [eventId, setEventId] = useState(urlEventId);
   const [status, setStatus] = useState('idle');
   const [errorMsg, setErrorMsg] = useState('');
   const [matchedPhotos, setMatchedPhotos] = useState([]);
+  const [displayUrlMap, setDisplayUrlMap] = useState({});
+  const [newBadgeUrls, setNewBadgeUrls] = useState(() => new Set());
+  const [allowShowAll, setAllowShowAll] = useState(false);
+  const [hasShownAll, setHasShownAll] = useState(false);
+  const [isLoadingAll, setIsLoadingAll] = useState(false);
+
   const [downloadStatus, setDownloadStatus] = useState('idle');
-  const [downloadProgress, setDownloadProgress] = useState({ current: 0, total: 0 });
+  const [downloadProgress, setDownloadProgress] = useState({ current: 0, total: 0, statusText: '' });
   const [hasDownloaded, setHasDownloaded] = useState(false);
   const [showPostDownloadModal, setShowPostDownloadModal] = useState(false);
   const [selectedImageIdx, setSelectedImageIdx] = useState(null);
-  
+  const [isSingleDownloading, setIsSingleDownloading] = useState(false);
+
+  // Per-event session, delta updates, push & switching modal
+  const [activeSession, setActiveSession] = useState(null);
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const [updateBanner, setUpdateBanner] = useState(null); // { tone: 'success' | 'info' | 'error', text }
+  const [pushToast, setPushToast] = useState(null);
+  const [pushOptIn, setPushOptIn] = useState(true);
+  const [isRemovingIndex, setIsRemovingIndex] = useState(false);
+  const [switchModal, setSwitchModal] = useState(null); // { oldEventId, newEventId }
+
   // Custom JS Masonry State to bypass Safari CSS columns bugs
-  const [columnsCount, setColumnsCount] = useState(typeof window !== 'undefined' && window.innerWidth >= 768 ? 3 : 2);
+  const [columnsCount, setColumnsCount] = useState(
+    typeof window !== 'undefined' && window.innerWidth >= 768 ? 3 : 2
+  );
 
   useEffect(() => {
     const handleResize = () => setColumnsCount(window.innerWidth >= 768 ? 3 : 2);
@@ -119,8 +296,8 @@ export default function FaceSearch() {
 
   // Camera Assistant States
   const [isCameraOpen, setIsCameraOpen] = useState(false);
-  const [cameraMsg, setCameraMsg] = useState("Initializing camera...");
-  const [cameraProgress, setCameraProgress] = useState(0); 
+  const [cameraMsg, setCameraMsg] = useState('Initializing camera...');
+  const [cameraProgress, setCameraProgress] = useState(0);
 
   const imgRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -130,61 +307,396 @@ export default function FaceSearch() {
   const streamRef = useRef(null);
   const requestRef = useRef(null);
   const goodFramesCount = useRef(0);
+  const resolvedSourceRef = useRef(null);
+  const isCheckingUpdatesRef = useRef(false);
+  const lastCheckAttemptRef = useRef(0);
+  const shouldScrollResultsRef = useRef(false);
+
+  const closeCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    setIsCameraOpen(false);
+    if (requestRef.current) {
+      cancelAnimationFrame(requestRef.current);
+      requestRef.current = null;
+    }
+  }, []);
+
+  // Revoke any Web ObjectURLs and stop camera streams on unmount
+  useEffect(() => {
+    return () => {
+      closeCamera();
+      revokeCachedObjectUrls();
+    };
+  }, [closeCamera]);
+
+  const hydrateFromSession = useCallback(async (session) => {
+    setActiveSession(session);
+    setEventId(session.eventId);
+    setMatchedPhotos(session.matchedUrls || []);
+    setNewBadgeUrls(new Set(session.newUrls || []));
+    setStatus('complete');
+    setErrorMsg('');
+
+    const resolved = await resolveCachedPhotoUrls(session.eventId, session.matchedUrls || []);
+    setDisplayUrlMap(resolved);
+
+    fetchEventAiConfig(session.eventId)
+      .then((cfg) => setAllowShowAll(cfg.allowShowAll))
+      .catch(() => {});
+  }, []);
+
+  const runSilentManifestCheck = useCallback(async (sessionArg = null, { force = false } = {}) => {
+    const session = sessionArg || (await loadActiveSession());
+    if (!session || !session.eventId || !Array.isArray(session.descriptor) || session.descriptor.length === 0) {
+      return;
+    }
+
+    const now = Date.now();
+    if (isCheckingUpdatesRef.current) return;
+    if (!force && now - lastCheckAttemptRef.current < 5000) return;
+
+    isCheckingUpdatesRef.current = true;
+    lastCheckAttemptRef.current = now;
+    setIsCheckingUpdates(true);
+
+    try {
+      const source = await resolveEventSource(session.eventId);
+      if (source.type !== 'manifest' || !source.manifest) {
+        return;
+      }
+
+      const manifestUpdatedMs = source.manifest.updatedAt
+        ? new Date(source.manifest.updatedAt).getTime()
+        : 0;
+      const lastCheckedMs = session.lastCheckedAt
+        ? new Date(session.lastCheckedAt).getTime()
+        : 0;
+
+      if (!manifestUpdatedMs || manifestUpdatedMs <= lastCheckedMs) {
+        if (force) {
+          setUpdateBanner({
+            tone: 'info',
+            text: 'Your gallery is already up to date.',
+          });
+        }
+        return;
+      }
+
+      const data = await matchAiFaces({
+        eventId: session.eventId,
+        manifestUrl: source.url,
+        selfieVector: session.descriptor,
+        since: session.lastCheckedAt || undefined,
+      });
+
+      const returned = Array.isArray(data.newPhotos)
+        ? data.newPhotos
+        : Array.isArray(data.photos)
+          ? data.photos
+          : [];
+      const existingSet = new Set(session.matchedUrls || []);
+      const freshUrls = Array.from(new Set(returned.filter((u) => u && !existingSet.has(u))));
+      const nextCheckedAt =
+        data.checkedThrough || source.manifest.updatedAt || new Date().toISOString();
+
+      if (freshUrls.length > 0) {
+        const mergedUrls = [...freshUrls, ...(session.matchedUrls || [])];
+        const updatedSession = await saveActiveSession({
+          ...session,
+          matchedUrls: mergedUrls,
+          newUrls: freshUrls,
+          lastCheckedAt: nextCheckedAt,
+          updatedAt: new Date().toISOString(),
+        });
+
+        setActiveSession(updatedSession);
+        setMatchedPhotos(mergedUrls);
+        setNewBadgeUrls(new Set(freshUrls));
+
+        const msg = `${freshUrls.length} new photo${freshUrls.length === 1 ? '' : 's'} found and added!`;
+        setUpdateBanner({ tone: 'success', text: msg });
+        setPushToast(msg);
+        setTimeout(() => setPushToast(null), 5000);
+
+        Haptics.notification({ type: NotificationType.Success }).catch(() => {});
+
+        await cacheMatchedPhotos(session.eventId, freshUrls);
+        const resolved = await resolveCachedPhotoUrls(session.eventId, mergedUrls);
+        setDisplayUrlMap(resolved);
+      } else {
+        const updatedSession = await saveActiveSession({
+          ...session,
+          lastCheckedAt: nextCheckedAt,
+          updatedAt: new Date().toISOString(),
+        });
+        setActiveSession(updatedSession);
+        setUpdateBanner({
+          tone: 'info',
+          text: 'Checked new photos — no new photos of you in this upload yet.',
+        });
+      }
+    } catch (err) {
+      console.warn('Silent manifest check failed:', err);
+      if (force) {
+        setUpdateBanner({
+          tone: 'error',
+          text: err.message || 'Could not check for new photos right now.',
+        });
+      }
+    } finally {
+      isCheckingUpdatesRef.current = false;
+      setIsCheckingUpdates(false);
+    }
+  }, []);
+
+  // Reactive route/query handling + active per-event session hydration
+  useEffect(() => {
+    let cancelled = false;
+
+    const syncRouteAndSession = async () => {
+      const session = await loadActiveSession();
+      if (cancelled) return;
+
+      if (session) {
+        await hydrateFromSession(session);
+        if (cancelled) return;
+
+        if (urlEventId && urlEventId.toLowerCase() !== session.eventId.toLowerCase()) {
+          setSwitchModal({ oldEventId: session.eventId, newEventId: urlEventId });
+        } else {
+          setSwitchModal(null);
+          runSilentManifestCheck(session);
+        }
+      } else {
+        setActiveSession(null);
+        setSwitchModal(null);
+        if (urlEventId) {
+          setEventId(urlEventId);
+          setErrorMsg('');
+        }
+      }
+    };
+
+    syncRouteAndSession();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [urlEventId, location.key, hydrateFromSession, runSilentManifestCheck]);
+
+  // Listen for app resume, tab visibility, and foreground push notifications
+  useEffect(() => {
+    const handleResumeCheck = async () => {
+      const session = await loadActiveSession();
+      if (session && (!urlEventId || urlEventId.toLowerCase() === session.eventId.toLowerCase())) {
+        runSilentManifestCheck(session);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        handleResumeCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let appStateHandlePromise = null;
+    if (Capacitor.isNativePlatform()) {
+      appStateHandlePromise = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          handleResumeCheck();
+        }
+      }).catch(() => null);
+    }
+
+    const removePushListener = addAiPushForegroundListener((notification) => {
+      const notifEventId = notification?.data?.eventId;
+      loadActiveSession().then((session) => {
+        if (
+          session &&
+          (!notifEventId || String(notifEventId).toLowerCase() === session.eventId.toLowerCase())
+        ) {
+          runSilentManifestCheck(session, { force: true });
+        }
+      });
+    });
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      removePushListener();
+      if (appStateHandlePromise) {
+        appStateHandlePromise.then((handle) => {
+          if (handle && typeof handle.remove === 'function') {
+            handle.remove().catch(() => {});
+          }
+        });
+      }
+    };
+  }, [urlEventId, runSilentManifestCheck]);
+
+  const processImageCapture = useCallback(async (dataUrl) => {
+    try {
+      setStatus('analyzing');
+      Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+      const img = new Image();
+      img.src = dataUrl;
+      await new Promise((res, rej) => {
+        img.onload = res;
+        img.onerror = rej;
+      });
+
+      // Yield main thread so 'Analyzing' UI paints before WebGL locks the frame
+      await new Promise((r) => setTimeout(r, 150));
+
+      const descriptor = await extractSingleFace(img);
+      if (!descriptor) throw new Error('No face detected. Try a clearer, well-lit photo.');
+      img.src = '';
+
+      setStatus('fetching');
+      let source = resolvedSourceRef.current;
+      const cleanId = eventId ? eventId.trim() : '';
+      if (!source || source.resolvedEventId.toLowerCase() !== cleanId.toLowerCase()) {
+        source = await resolveEventSource(cleanId);
+        resolvedSourceRef.current = source;
+      }
+
+      const resolvedEventId = source.resolvedEventId;
+      const vectorArray = Array.from(descriptor);
+
+      const payload =
+        source.type === 'manifest'
+          ? {
+              eventId: resolvedEventId,
+              manifestUrl: source.url,
+              selfieVector: vectorArray,
+            }
+          : {
+              eventId: resolvedEventId,
+              indexUrl: source.url,
+              selfieVector: vectorArray,
+            };
+
+      const data = await matchAiFaces(payload);
+      const photos = Array.from(new Set((data.photos || data.newPhotos || []).filter(Boolean)));
+      const checkedThrough =
+        data.checkedThrough || source.manifest?.updatedAt || new Date().toISOString();
+
+      // Clear any stale prior session before saving the newly active event
+      await clearActiveSession();
+
+      let pushToken = null;
+      if (Capacitor.isNativePlatform() && pushOptIn) {
+        pushToken = await registerAiEventPush(resolvedEventId);
+      }
+
+      const saved = await saveActiveSession({
+        eventId: resolvedEventId,
+        descriptor: vectorArray,
+        matchedUrls: photos,
+        newUrls: [],
+        lastCheckedAt: checkedThrough,
+        updatedAt: new Date().toISOString(),
+        pushToken,
+      });
+
+      setActiveSession(saved);
+      setEventId(resolvedEventId);
+      setMatchedPhotos(photos);
+      setNewBadgeUrls(new Set());
+      shouldScrollResultsRef.current = true;
+      setStatus('complete');
+      Haptics.notification({ type: NotificationType.Success }).catch(() => {});
+
+      // Cache matched photos off-heap in background so reopen renders instantaneously
+      if (photos.length > 0) {
+        cacheMatchedPhotos(resolvedEventId, photos).then(async () => {
+          const resolvedMap = await resolveCachedPhotoUrls(resolvedEventId, photos);
+          setDisplayUrlMap(resolvedMap);
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      Haptics.notification({ type: NotificationType.Error }).catch(() => {});
+      setStatus('error');
+      setErrorMsg(`Error: ${err.message}`);
+    }
+  }, [eventId, pushOptIn]);
+
+  const handleAutoCapture = useCallback(() => {
+    if (!videoRef.current) return;
+    Haptics.impact({ style: ImpactStyle.Medium }).catch(() => {});
+    const canvas = document.createElement('canvas');
+    canvas.width = videoRef.current.videoWidth;
+    canvas.height = videoRef.current.videoHeight;
+    const ctx = canvas.getContext('2d');
+
+    // Mirror draw for front camera
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+
+    closeCamera();
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    processImageCapture(dataUrl);
+  }, [closeCamera, processImageCapture]);
 
   // Live Camera tracking Loop
   useEffect(() => {
     if (isCameraOpen && videoRef.current && streamRef.current) {
       videoRef.current.srcObject = streamRef.current;
       let lastTime = 0;
-      
+
       const loop = async (time) => {
         if (!isCameraOpen) return;
-        
-        if (time - lastTime < 100) { // Limit to ~10 FPS for mobile battery
+
+        if (time - lastTime < 100) {
           requestRef.current = requestAnimationFrame(loop);
           return;
         }
         lastTime = time;
-        
+
         if (videoRef.current && videoRef.current.readyState === 4) {
           try {
             const detection = await detectLiveFaceBox(videoRef.current);
             if (!detection) {
-              setCameraMsg("Face not found. Look into the camera.");
+              setCameraMsg('Face not found. Look into the camera.');
               setCameraProgress(0);
               goodFramesCount.current = 0;
             } else {
               const { box, score } = detection;
               const vW = videoRef.current.videoWidth;
               const vH = videoRef.current.videoHeight;
-              
+
               const boxW = (box.width / vW) * 100;
-              const boxX = (box.x / vW) * 100 + (boxW/2);
-              const boxY = (box.y / vH) * 100 + ((box.height / vH) * 100 / 2);
+              const boxX = (box.x / vW) * 100 + boxW / 2;
+              const boxY = (box.y / vH) * 100 + ((box.height / vH) * 100) / 2;
 
               let isGood = true;
 
-              if (score < 0.55) { 
-                setCameraMsg("Poor lighting or angle. Face the camera clearly."); 
-                isGood = false; 
-              } else if (boxW < 18) { 
-                setCameraMsg("Too far! Move closer for better quality."); 
-                isGood = false; 
-              } else if (boxW > 60) { 
-                setCameraMsg("Too close! Move slightly back."); 
-                isGood = false; 
+              if (score < 0.55) {
+                setCameraMsg('Poor lighting or angle. Face the camera clearly.');
+                isGood = false;
+              } else if (boxW < 18) {
+                setCameraMsg('Too far! Move closer for better quality.');
+                isGood = false;
+              } else if (boxW > 60) {
+                setCameraMsg('Too close! Move slightly back.');
+                isGood = false;
               } else if (Math.abs(boxX - 50) > 15 || Math.abs(boxY - 50) > 18) {
-                setCameraMsg("Center your face in the oval."); 
+                setCameraMsg('Center your face in the oval.');
                 isGood = false;
               }
 
               if (isGood) {
-                setCameraMsg("Perfect! Hold still...");
+                setCameraMsg('Perfect! Hold still...');
                 goodFramesCount.current += 1;
-                setCameraProgress(Math.min((goodFramesCount.current / 18) * 100, 100)); // ~1.8s
-                
+                setCameraProgress(Math.min((goodFramesCount.current / 18) * 100, 100));
+
                 if (goodFramesCount.current >= 18) {
-                  // Capture!
                   cancelAnimationFrame(requestRef.current);
                   handleAutoCapture();
                   return;
@@ -194,218 +706,322 @@ export default function FaceSearch() {
                 setCameraProgress(0);
               }
             }
-          } catch(e) {}
+          } catch {
+            // Keep tracking loop resilient on transient detection errors
+          }
         }
         requestRef.current = requestAnimationFrame(loop);
       };
-      
+
       videoRef.current.onloadedmetadata = () => {
-        videoRef.current.play();
+        videoRef.current?.play();
         requestRef.current = requestAnimationFrame(loop);
       };
     }
-    
+
     return () => {
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
     };
-  }, [isCameraOpen]);
+  }, [isCameraOpen, handleAutoCapture]);
 
-  // Auto-scroll to results
+  // Auto-scroll to results after fresh scan
   useEffect(() => {
-    if (status === 'complete') {
+    if (status === 'complete' && matchedPhotos.length > 0 && shouldScrollResultsRef.current) {
+      shouldScrollResultsRef.current = false;
       setTimeout(() => {
         resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 500);
+      }, 400);
     }
-  }, [status]);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const event = params.get('eventId');
-    if (event) setEventId(event);
-  }, []);
+  }, [status, matchedPhotos.length]);
 
   // Lightbox keyboard nav
   useEffect(() => {
     if (selectedImageIdx === null) return;
     const handleKey = (e) => {
       if (e.key === 'Escape') setSelectedImageIdx(null);
-      if (e.key === 'ArrowRight') setSelectedImageIdx(i => Math.min(i + 1, matchedPhotos.length - 1));
-      if (e.key === 'ArrowLeft') setSelectedImageIdx(i => Math.max(i - 1, 0));
+      if (e.key === 'ArrowRight') setSelectedImageIdx((i) => Math.min(i + 1, matchedPhotos.length - 1));
+      if (e.key === 'ArrowLeft') setSelectedImageIdx((i) => Math.max(i - 1, 0));
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [selectedImageIdx, matchedPhotos.length]);
 
-  const handleTouchStart = (e) => { touchStartX.current = e.touches[0].clientX; };
+  const handleTouchStart = (e) => {
+    touchStartX.current = e.touches[0].clientX;
+  };
   const handleTouchEnd = (e) => {
     const diff = touchStartX.current - e.changedTouches[0].clientX;
     if (Math.abs(diff) > 50) {
-      if (diff > 0) setSelectedImageIdx(i => Math.min(i + 1, matchedPhotos.length - 1));
-      else setSelectedImageIdx(i => Math.max(i - 1, 0));
+      if (diff > 0) setSelectedImageIdx((i) => Math.min(i + 1, matchedPhotos.length - 1));
+      else setSelectedImageIdx((i) => Math.max(i - 1, 0));
     }
   };
 
-  // ── Remove false positive photo ──
-  const removePhoto = (e, idxToRemove) => {
+  const getDisplayUrl = (remoteUrl) => displayUrlMap[remoteUrl] || remoteUrl;
+
+  // Remove false positive photo
+  const removePhoto = async (e, idxToRemove) => {
     e.stopPropagation();
-    setMatchedPhotos(prev => prev.filter((_, idx) => idx !== idxToRemove));
+    const removedUrl = matchedPhotos[idxToRemove];
+    const nextPhotos = matchedPhotos.filter((_, idx) => idx !== idxToRemove);
+    setMatchedPhotos(nextPhotos);
+
+    setNewBadgeUrls((prev) => {
+      const next = new Set(prev);
+      next.delete(removedUrl);
+      return next;
+    });
+
+    if (activeSession) {
+      const nextNewUrls = (activeSession.newUrls || []).filter((u) => u !== removedUrl);
+      const updated = await saveActiveSession({
+        ...activeSession,
+        matchedUrls: nextPhotos,
+        newUrls: nextNewUrls,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => null);
+      if (updated) setActiveSession(updated);
+      await removeCachedPhoto(activeSession.eventId, removedUrl);
+    }
   };
 
-  // ── Reusable Watermark Helper ──
-  const applyWatermark = (url) => new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      // Scale down image to guarantee 200-300KB final size
-      const MAX_DIM = 1600;
-      let width = img.width;
-      let height = img.height;
-      if (width > height && width > MAX_DIM) {
-        height *= MAX_DIM / width;
-        width = MAX_DIM;
-      } else if (height > MAX_DIM) {
-        width *= MAX_DIM / height;
-        height = MAX_DIM;
-      }
+  // Reusable Watermark Helper (prefers cached local display URI, falls back to remote HTTPS)
+  const applyWatermark = (primaryUrl, fallbackUrl = null) =>
+    new Promise((resolve) => {
+      const loadAndDraw = (srcUrl, allowFallback) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          const MAX_DIM = 1600;
+          let width = img.width;
+          let height = img.height;
+          if (width > height && width > MAX_DIM) {
+            height *= MAX_DIM / width;
+            width = MAX_DIM;
+          } else if (height > MAX_DIM) {
+            width *= MAX_DIM / height;
+            height = MAX_DIM;
+          }
 
-      const wm = new Image();
-      wm.src = watermarkLogo;
-      wm.onload = () => {
-        const c = document.createElement('canvas');
-        c.width = width; c.height = height;
-        const ctx = c.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
-        // Watermark size and position
-        const wmW = width * 0.15, wmH = wm.height * (wmW / wm.width), pad = width * 0.03;
-        ctx.globalAlpha = 0.9;
-        ctx.drawImage(wm, width - wmW - pad, height - wmH - pad, wmW, wmH);
-        c.toBlob((b) => resolve(b), 'image/jpeg', 0.75);
+          const wm = new Image();
+          wm.src = watermarkLogo;
+          wm.onload = () => {
+            const c = document.createElement('canvas');
+            c.width = width;
+            c.height = height;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(img, 0, 0, width, height);
+            const wmW = width * 0.15;
+            const wmH = wm.height * (wmW / wm.width);
+            const pad = width * 0.03;
+            ctx.globalAlpha = 0.9;
+            ctx.drawImage(wm, width - wmW - pad, height - wmH - pad, wmW, wmH);
+            c.toBlob((b) => resolve(b), 'image/jpeg', 0.75);
+          };
+          wm.onerror = () => {
+            const c = document.createElement('canvas');
+            c.width = width;
+            c.height = height;
+            c.getContext('2d').drawImage(img, 0, 0, width, height);
+            c.toBlob((b) => resolve(b), 'image/jpeg', 0.75);
+          };
+        };
+        img.onerror = () => {
+          if (allowFallback && fallbackUrl && fallbackUrl !== srcUrl) {
+            loadAndDraw(fallbackUrl, false);
+          } else {
+            resolve(null);
+          }
+        };
+        img.src = srcUrl;
       };
-      wm.onerror = () => {
-        const c = document.createElement('canvas');
-        c.width = width; c.height = height;
-        c.getContext('2d').drawImage(img, 0, 0, width, height);
-        c.toBlob((b) => resolve(b), 'image/jpeg', 0.75);
-      };
-    };
-    img.onerror = () => resolve(null);
-    img.src = url;
-  });
 
-  // ── Download with watermark ──
+      loadAndDraw(primaryUrl, true);
+    });
+
+  // Download all with watermark
   const handleDownloadAll = async () => {
     if (matchedPhotos.length === 0) return;
     Haptics.impact({ style: ImpactStyle.Medium }).catch(() => {});
     setDownloadStatus('downloading');
-    setDownloadProgress({ current: 0, total: matchedPhotos.length });
+    setDownloadProgress({ current: 0, total: matchedPhotos.length, statusText: '' });
+
     try {
-      const blobItems = [];
-      for (let idx = 0; idx < matchedPhotos.length; idx++) {
-        const blob = await applyWatermark(matchedPhotos[idx]);
-        if (blob) {
-          blobItems.push({ blob, filename: `${eventId}_YogiStudio_Photo_${idx + 1}.jpg` });
+      if (Capacitor.isNativePlatform()) {
+        const blobItems = [];
+        for (let idx = 0; idx < matchedPhotos.length; idx++) {
+          const remoteUrl = matchedPhotos[idx];
+          const blob = await applyWatermark(getDisplayUrl(remoteUrl), remoteUrl);
+          if (blob) {
+            blobItems.push({ blob, filename: `${eventId}_YogiStudio_Photo_${idx + 1}.jpg` });
+          }
+          setDownloadProgress({ current: idx + 1, total: matchedPhotos.length, statusText: '' });
         }
-        setDownloadProgress({ current: idx + 1, total: matchedPhotos.length });
+        if (blobItems.length > 0) {
+          await saveMultipleFilesHelper(blobItems, 'Yogi Studio Memories');
+        }
+      } else {
+        const zip = new JSZip();
+        for (let idx = 0; idx < matchedPhotos.length; idx++) {
+          const remoteUrl = matchedPhotos[idx];
+          const blob = await applyWatermark(getDisplayUrl(remoteUrl), remoteUrl);
+          if (blob) {
+            zip.file(`${eventId}_YogiStudio_Photo_${idx + 1}.jpg`, blob);
+          }
+          setDownloadProgress({ current: idx + 1, total: matchedPhotos.length, statusText: '' });
+        }
+        setDownloadProgress({
+          current: matchedPhotos.length,
+          total: matchedPhotos.length,
+          statusText: 'Zipping...',
+        });
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        saveAs(zipBlob, `${eventId}_YogiStudio_Memories.zip`);
       }
-      if (blobItems.length > 0) {
-        await saveMultipleFilesHelper(blobItems, 'Yogi Studio Memories');
-      }
+
       Haptics.notification({ type: NotificationType.Success }).catch(() => {});
       setDownloadStatus('done');
       setHasDownloaded(true);
       setShowPostDownloadModal(true);
       setTimeout(() => setDownloadStatus('idle'), 3000);
-    } catch (err) { console.error(err); setDownloadStatus('idle'); }
-  };
-
-  const closeCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop());
+    } catch (err) {
+      console.error(err);
+      setDownloadStatus('idle');
     }
-    setIsCameraOpen(false);
-    if (requestRef.current) cancelAnimationFrame(requestRef.current);
   };
 
-  const handleAutoCapture = () => {
-    if (!videoRef.current) return;
-    Haptics.impact({ style: ImpactStyle.Medium }).catch(() => {});
-    const canvas = document.createElement('canvas');
-    canvas.width = videoRef.current.videoWidth;
-    canvas.height = videoRef.current.videoHeight;
-    const ctx = canvas.getContext('2d');
-    
-    // Mirror draw for front camera
-    ctx.translate(canvas.width, 0);
-    ctx.scale(-1, 1);
-    ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
-    
-    closeCamera();
-    
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-    processImageCapture(dataUrl);
-  };
+  // Show All Event Images (supports both manifest.json batches and legacy face_index.json)
+  const handleShowAllImages = async () => {
+    if (!eventId) return;
+    setIsLoadingAll(true);
+    // Preserve intentional 15-second delay synced from main
+    await new Promise((resolve) => setTimeout(resolve, 15000));
 
-  const findEventIndexUrl = async (rawId) => {
-    const cleanId = rawId ? rawId.trim() : '';
-    if (!cleanId) throw new Error('Please enter an Event Code.');
-    
-    // Check exact, lower, upper case variations concurrently
-    const candidates = Array.from(new Set([
-      cleanId,
-      cleanId.toLowerCase(),
-      cleanId.toUpperCase()
-    ]));
-
-    const bucket = import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || storage.app?.options?.storageBucket || 'yogistudio-2a41a.appspot.com';
-
-    const checkCandidate = async (candidate) => {
-      // 1. Fast path: check direct REST URL first (instant on native and web)
-      if (bucket) {
-        try {
-          const directUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/events%2F${encodeURIComponent(candidate)}%2Fface_index.json?alt=media`;
-          const checkRes = await fetch(directUrl, { method: 'GET' });
-          if (checkRes.ok) {
-            return { url: directUrl, resolvedEventId: candidate };
-          }
-        } catch (e) {
-          // ignore network check errors
-        }
-      }
-      // 2. Secondary path: Firebase getDownloadURL with short 3-second timeout
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('timeout')), 3000)
-      );
-      const url = await Promise.race([
-        getDownloadURL(ref(storage, `events/${candidate}/face_index.json`)),
-        timeoutPromise
-      ]);
-      return { url, resolvedEventId: candidate };
-    };
-
+    setStatus('checking');
+    setErrorMsg('');
     try {
-      return await Promise.any(candidates.map(checkCandidate));
-    } catch (aggregateError) {
-      throw new Error(`Event '${cleanId}' not found. Double-check your Event Code.`);
+      const source = await resolveEventSource(eventId);
+      let allUrls = [];
+
+      if (source.type === 'manifest' && source.manifest) {
+        const batchLists = await Promise.all(
+          (source.manifest.batches || []).map(async (batch) => {
+            try {
+              const batchUrl = batch.url || (batch.path ? await getDownloadURL(ref(storage, batch.path)) : null);
+              if (!batchUrl) return [];
+              const res = await fetch(batchUrl);
+              if (!res.ok) return [];
+              const batchData = await res.json();
+              return (batchData.photos || []).map((p) => p.photoUrl).filter(Boolean);
+            } catch {
+              return [];
+            }
+          })
+        );
+        allUrls = Array.from(new Set(batchLists.flat()));
+      } else {
+        const res = await fetch(source.url);
+        if (!res.ok) throw new Error('Failed to load event photos.');
+        const data = await res.json();
+        allUrls = Array.from(new Set((data.photos || []).map((p) => p.photoUrl).filter(Boolean)));
+      }
+
+      setMatchedPhotos(allUrls);
+      setHasShownAll(true);
+      setStatus('complete');
+
+      cacheMatchedPhotos(source.resolvedEventId, allUrls).then(async () => {
+        const resolved = await resolveCachedPhotoUrls(source.resolvedEventId, allUrls);
+        setDisplayUrlMap(resolved);
+      });
+
+      setTimeout(() => {
+        resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 400);
+    } catch (err) {
+      console.error(err);
+      setErrorMsg('Failed to load images.');
+      setStatus('idle');
+    } finally {
+      setIsLoadingAll(false);
+    }
+  };
+
+  const handleConfirmSwitchEvent = async () => {
+    if (!switchModal) return;
+    const nextEvent = switchModal.newEventId;
+    await clearActiveSession();
+    setSwitchModal(null);
+    setActiveSession(null);
+    setMatchedPhotos([]);
+    setDisplayUrlMap({});
+    setNewBadgeUrls(new Set());
+    setUpdateBanner(null);
+    setHasShownAll(false);
+    setAllowShowAll(false);
+    setHasDownloaded(false);
+    setSelectedImageIdx(null);
+    setErrorMsg('');
+    setStatus('idle');
+    setEventId(nextEvent);
+    resolvedSourceRef.current = null;
+  };
+
+  const handleCancelSwitchEvent = () => {
+    if (!switchModal) return;
+    const oldEvent = switchModal.oldEventId;
+    setSwitchModal(null);
+    setSearchParams({ eventId: oldEvent }, { replace: true });
+  };
+
+  const handleRemoveFaceIndex = async () => {
+    setIsRemovingIndex(true);
+    Haptics.impact({ style: ImpactStyle.Medium }).catch(() => {});
+    try {
+      await clearActiveSession();
+      setActiveSession(null);
+      setMatchedPhotos([]);
+      setDisplayUrlMap({});
+      setNewBadgeUrls(new Set());
+      setUpdateBanner(null);
+      setStatus('idle');
+      setEventId('');
+      navigate('/');
+    } finally {
+      setIsRemovingIndex(false);
     }
   };
 
   const triggerCamera = async () => {
-    if (!eventId) { setErrorMsg('Please enter an Event Code.'); return; }
-    setErrorMsg(''); setStatus('checking'); setMatchedPhotos([]); 
-
-    try {
-      // Validate Event exists before opening camera
-      await getDownloadURL(ref(storage, `events/${eventId}/face_index.json`));
-    } catch (error) {
-      setStatus('error');
-      setErrorMsg("Event not found. Double-check your Event Code.");
+    if (!eventId || !eventId.trim()) {
+      setErrorMsg('Please enter an Event Code.');
       return;
     }
-    
+
+    setErrorMsg('');
+    setUpdateBanner(null);
+    setStatus('checking');
+    setMatchedPhotos([]);
+    setDisplayUrlMap({});
+    setNewBadgeUrls(new Set());
+    setHasShownAll(false);
+
+    try {
+      const source = await resolveEventSource(eventId);
+      resolvedSourceRef.current = source;
+      setEventId(source.resolvedEventId);
+
+      const cfg = await fetchEventAiConfig(source.resolvedEventId);
+      setAllowShowAll(cfg.allowShowAll);
+    } catch (error) {
+      setStatus('error');
+      setErrorMsg(error.message || 'Event not found. Double-check your Event Code.');
+      return;
+    }
+
     setStatus('idle');
 
-    // ── Android: Use native Capacitor Camera (getUserMedia doesn't work in Android WebView) ──
+    // Android: Use native Capacitor Camera (getUserMedia isn't reliable in Android WebView)
     if (Capacitor.getPlatform() === 'android') {
       try {
         const image = await Camera.getPhoto({
@@ -421,86 +1037,32 @@ export default function FaceSearch() {
           await processImageCapture(image.dataUrl);
         }
       } catch (err) {
-        // User cancelled — just reset to idle quietly
         if (err?.message?.includes('cancelled') || err?.message?.includes('cancel')) {
           setStatus('idle');
         } else {
-          console.error("Native camera error:", err);
+          console.error('Native camera error:', err);
           setStatus('error');
           setErrorMsg('Camera error. Please try again or use the file upload.');
-          // Fallback to file picker
           fileInputRef.current?.click();
         }
       }
       return;
     }
 
-    // ── Web / iOS: Use the Yogi AI Camera Assistant ──
+    // Web / iOS: Live Yogi AI Camera Assistant
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ 
-        video: { facingMode: 'user' } 
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user' },
       });
       streamRef.current = stream;
-      setCameraMsg("Initializing AI engine...");
+      setCameraMsg('Initializing AI engine...');
       setCameraProgress(0);
       goodFramesCount.current = 0;
       setIsCameraOpen(true);
-    } catch (err) {
+    } catch {
       Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
-      console.warn("Camera denied/unavailable. Falling back to native file upload.");
+      console.warn('Camera denied/unavailable. Falling back to file upload.');
       fileInputRef.current?.click();
-    }
-  };
-
-  const processImageCapture = async (dataUrl) => {
-    try {
-      setStatus('analyzing');
-      Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
-      const img = new Image(); img.src = dataUrl;
-      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
-      
-      // CRITICAL: Yield the main thread so the browser can paint the 'Analyzing' UI 
-      // before faceApi locks up the CPU/GPU for a few seconds.
-      await new Promise(r => setTimeout(r, 150));
-      
-      const descriptor = await extractSingleFace(img);
-      if (!descriptor) throw new Error("No face detected. Try a clearer, well-lit photo.");
-      img.src = '';
-      setStatus('fetching');
-      let indexUrl;
-      let resolvedEventId = eventId ? eventId.trim() : '';
-      try {
-        const res = await findEventIndexUrl(resolvedEventId);
-        indexUrl = res.url;
-        resolvedEventId = res.resolvedEventId;
-      } catch (err) {
-        throw new Error(`Event '${resolvedEventId}' not found. Double-check your Event Code.`);
-      }
-      const payload = { eventId: resolvedEventId, indexUrl, selfieVector: Array.from(descriptor) };
-      
-      // By sending as text/plain, we bypass the CORS OPTIONS preflight request entirely.
-      // Safari notoriously drops connections if too many OPTIONS requests happen or if it fails to cache them.
-      // AWS Lambda JSON.parse() doesn't care about the Content-Type header.
-      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/match-face`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify(payload)
-      });
-
-      if (!response.ok) { 
-        const d = await response.json().catch(() => ({})); 
-        throw new Error(d.message || d.error || 'Something went wrong.'); 
-      }
-      
-      const data = await response.json();
-      setMatchedPhotos(data.photos || []);
-      setStatus('complete');
-      Haptics.notification({ type: NotificationType.Success }).catch(() => {});
-    } catch (err) { 
-      console.error(err); 
-      Haptics.notification({ type: NotificationType.Error }).catch(() => {});
-      setStatus('error'); 
-      setErrorMsg(`Error: ${err.message}`); 
     }
   };
 
@@ -510,51 +1072,67 @@ export default function FaceSearch() {
     Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
     e.target.value = '';
     try {
-      const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = (e) => res(e.target.result); r.onerror = rej; r.readAsDataURL(file); });
+      const dataUrl = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = (ev) => res(ev.target.result);
+        r.onerror = rej;
+        r.readAsDataURL(file);
+      });
       await processImageCapture(dataUrl);
-    } catch (err) { console.error(err); setStatus('error'); setErrorMsg(err.message || 'Something went wrong.'); }
+    } catch (err) {
+      console.error(err);
+      setStatus('error');
+      setErrorMsg(err.message || 'Something went wrong.');
+    }
   };
 
-  // ── Derived state ──
+  // Derived state
   const steps = [
     { id: 'upload', label: 'Selfie', icon: CameraIcon },
     { id: 'analyze', label: 'Analysing', icon: Sparkles },
     { id: 'search', label: 'Searching', icon: Search },
     { id: 'results', label: 'Found', icon: Heart },
   ];
-  const activeStep = status === 'idle' || status === 'error' ? -1 : status === 'capturing' ? 0 : status === 'analyzing' ? 1 : status === 'fetching' ? 2 : status === 'complete' ? 3 : -1;
+  const activeStep =
+    status === 'idle' || status === 'error'
+      ? -1
+      : status === 'capturing'
+        ? 0
+        : status === 'analyzing'
+          ? 1
+          : status === 'fetching'
+            ? 2
+            : status === 'complete'
+              ? 3
+              : -1;
   const isProcessing = ['checking', 'capturing', 'analyzing', 'fetching'].includes(status);
   const isComplete = status === 'complete';
 
-  // Staggered letter animation for the title
-  const titleWord1 = "Find Your";
-  const titleWord2 = "Moments";
+  const titleWord1 = 'Find Your';
+  const titleWord2 = 'Moments';
 
   /* ═══════════════════════════════════════════════════════════
      RENDER
      ═══════════════════════════════════════════════════════════ */
   return (
     <div className="min-h-screen bg-[#020202] relative overflow-x-hidden">
-      {/* ═══ CINEMATIC BACKGROUND (Optimized for Mobile) ═══ */}
+      {/* Cinematic Background (Lightweight GPU-friendly gradients without SVG turbulence filter) */}
       <div className="fixed inset-0 pointer-events-none z-0">
-        {/* Giant ambient orb top-right */}
         <div
           className="absolute -top-[200px] -right-[200px] w-[700px] h-[700px] rounded-full"
           style={{ background: 'radial-gradient(circle, rgba(212,160,23,0.06) 0%, transparent 60%)' }}
         />
-        {/* Orb bottom-left */}
         <div
           className="absolute -bottom-[200px] -left-[200px] w-[600px] h-[600px] rounded-full"
           style={{ background: 'radial-gradient(circle, rgba(245,158,11,0.04) 0%, transparent 60%)' }}
         />
-        {/* Center pulse */}
         <div
           className="absolute top-1/3 left-1/2 -translate-x-1/2 w-[500px] h-[500px] rounded-full"
           style={{ background: 'radial-gradient(circle, rgba(255,215,0,0.04) 0%, transparent 60%)' }}
         />
 
-        {/* Architectural grid */}
-        <div className="absolute inset-0 opacity-[0.025]"
+        <div
+          className="absolute inset-0 opacity-[0.025]"
           style={{
             backgroundImage: `
               linear-gradient(rgba(255,215,0,0.15) 1px, transparent 1px),
@@ -563,36 +1141,22 @@ export default function FaceSearch() {
             backgroundSize: '80px 80px',
           }}
         />
-        {/* Diagonal architectural lines */}
-        <svg className="absolute inset-0 w-full h-full opacity-[0.015]" preserveAspectRatio="none">
-          <line x1="0" y1="0" x2="100%" y2="100%" stroke="rgba(255,215,0,1)" strokeWidth="0.5" />
-          <line x1="100%" y1="0" x2="0" y2="100%" stroke="rgba(255,215,0,1)" strokeWidth="0.5" />
-          <line x1="50%" y1="0" x2="50%" y2="100%" stroke="rgba(255,215,0,1)" strokeWidth="0.5" />
-          <line x1="0" y1="50%" x2="100%" y2="50%" stroke="rgba(255,215,0,1)" strokeWidth="0.5" />
-        </svg>
-
-        {/* Floating particles */}
-        {[...Array(12)].map((_, i) => (
-          <motion.div
-            key={i}
-            initial={{ opacity: 0 }}
-            animate={{
-              opacity: [0, 0.5, 0],
-              y: [0, -150],
-              x: [0, (Math.random() - 0.5) * 80],
-            }}
-            transition={{ duration: 5 + Math.random() * 4, delay: i * 0.8, repeat: Infinity }}
-            className="absolute rounded-full"
-            style={{
-              width: 3 + Math.random() * 4,
-              height: 3 + Math.random() * 4,
-              left: `${10 + Math.random() * 80}%`,
-              top: `${30 + Math.random() * 50}%`,
-              background: `radial-gradient(circle, rgba(255,215,0,${0.3 + Math.random() * 0.4}) 0%, transparent 70%)`,
-            }}
-          />
-        ))}
       </div>
+
+      {/* Floating Toast for New Push / New Batch Matches */}
+      <AnimatePresence>
+        {pushToast && (
+          <motion.div
+            initial={{ opacity: 0, y: -20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -20 }}
+            className="fixed top-20 left-1/2 -translate-x-1/2 z-[70] px-5 py-3 rounded-full bg-gold text-black font-semibold text-sm shadow-[0_10px_40px_rgba(212,175,55,0.4)] flex items-center gap-2"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>{pushToast}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <div className="relative z-10 pt-32 md:pt-24 pb-20 px-4 md:px-6 flex flex-col items-center min-h-screen">
         {/* Back */}
@@ -606,32 +1170,28 @@ export default function FaceSearch() {
           <span className="text-sm hidden md:inline">Back</span>
         </motion.button>
 
-        {/* ═══ HERO SECTION ═══ */}
+        {/* Hero Section */}
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
-          transition={{ duration: 1.2 }}
+          transition={{ duration: 0.9 }}
           className="w-full max-w-lg mx-auto text-center mb-6 pt-2"
         >
-          {/* Orbital icon system */}
           <div className="relative w-28 h-28 mx-auto mb-8">
-            {/* Orbit rings */}
             <OrbitalRing radius={52} duration={12} delay={0} dotSize={4} color="gold" />
             <OrbitalRing radius={44} duration={8} delay={1} dotSize={3} color="white" />
             <OrbitalRing radius={60} duration={18} delay={0.5} dotSize={3} color="gold" />
-            
-            {/* Pulsing halo */}
+
             <motion.div
               animate={{ scale: [1, 1.6, 1], opacity: [0.1, 0, 0.1] }}
               transition={{ duration: 3, repeat: Infinity }}
               className="absolute inset-2 bg-gold/20 rounded-2xl blur-md"
             />
-            
-            {/* Main icon container */}
+
             <motion.div
               initial={{ scale: 0, rotateY: 180 }}
               animate={{ scale: 1, rotateY: 0 }}
-              transition={{ type: 'spring', stiffness: 150, damping: 15, delay: 0.3 }}
+              transition={{ type: 'spring', stiffness: 150, damping: 15, delay: 0.2 }}
               className="absolute inset-4 bg-[#080808] rounded-2xl flex items-center justify-center border border-gold/20 shadow-[0_0_50px_rgba(255,215,0,0.08),inset_0_1px_0_rgba(255,255,255,0.05)]"
             >
               <ScanLine />
@@ -641,7 +1201,6 @@ export default function FaceSearch() {
             </motion.div>
           </div>
 
-          {/* Staggered title animation */}
           <h1 className="text-3xl md:text-5xl font-serif text-white mb-4 tracking-tight leading-tight">
             <span className="block">
               {titleWord1.split('').map((char, i) => (
@@ -649,7 +1208,7 @@ export default function FaceSearch() {
                   key={i}
                   initial={{ opacity: 0, y: 20 }}
                   animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.5 + i * 0.04, duration: 0.4 }}
+                  transition={{ delay: 0.35 + i * 0.03, duration: 0.35 }}
                   className="inline-block"
                   style={{ marginRight: char === ' ' ? '0.3em' : '0' }}
                 >
@@ -658,13 +1217,15 @@ export default function FaceSearch() {
               ))}
             </span>
             <motion.span
-              initial={{ opacity: 0, y: 30, filter: 'blur(10px)' }}
-              animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-              transition={{ delay: 1, duration: 0.8, ease: 'easeOut' }}
+              initial={{ opacity: 0, y: 24 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: 0.7, duration: 0.6, ease: 'easeOut' }}
               className="block mt-1"
             >
               <span className="relative inline-block">
-                <span className="text-transparent bg-clip-text bg-gradient-to-r from-amber-300 via-gold to-amber-400">{titleWord2}</span>
+                <span className="text-transparent bg-clip-text bg-gradient-to-r from-amber-300 via-gold to-amber-400">
+                  {titleWord2}
+                </span>
                 <motion.span
                   animate={{ scaleX: [0, 1, 1, 0], originX: ['0%', '0%', '100%', '100%'] }}
                   transition={{ duration: 4, repeat: Infinity, ease: 'easeInOut', times: [0, 0.3, 0.7, 1] }}
@@ -677,14 +1238,14 @@ export default function FaceSearch() {
           <motion.p
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            transition={{ delay: 1.3 }}
+            transition={{ delay: 0.9 }}
             className="text-gray-600 text-sm md:text-base max-w-[280px] mx-auto leading-relaxed"
           >
             One selfie. Every photo of you. Instantly.
           </motion.p>
         </motion.div>
 
-        {/* ═══ PROGRESS STEPS ═══ */}
+        {/* Progress Steps */}
         <AnimatePresence>
           {activeStep >= 0 && (
             <motion.div
@@ -702,22 +1263,42 @@ export default function FaceSearch() {
                     <div key={step.id} className="flex flex-col items-center flex-1 relative">
                       {idx > 0 && <div className="absolute top-4 -left-1/2 right-1/2 h-[1px] bg-zinc-800/60" />}
                       {idx > 0 && isDone && (
-                        <motion.div initial={{ scaleX: 0 }} animate={{ scaleX: 1 }}
+                        <motion.div
+                          initial={{ scaleX: 0 }}
+                          animate={{ scaleX: 1 }}
                           className="absolute top-4 -left-1/2 right-1/2 h-[1px] bg-gold origin-left z-[1]"
-                          transition={{ duration: 0.5 }} />
+                          transition={{ duration: 0.5 }}
+                        />
                       )}
                       <motion.div
-                        animate={isActive ? { scale: [1, 1.2, 1], boxShadow: ['0 0 0px rgba(255,215,0,0)', '0 0 25px rgba(255,215,0,0.25)', '0 0 0px rgba(255,215,0,0)'] } : {}}
+                        animate={
+                          isActive
+                            ? {
+                                scale: [1, 1.2, 1],
+                                boxShadow: [
+                                  '0 0 0px rgba(255,215,0,0)',
+                                  '0 0 25px rgba(255,215,0,0.25)',
+                                  '0 0 0px rgba(255,215,0,0)',
+                                ],
+                              }
+                            : {}
+                        }
                         transition={isActive ? { duration: 2, repeat: Infinity } : {}}
                         className={`relative z-10 w-8 h-8 rounded-full flex items-center justify-center transition-all duration-500 ${
-                          isDone ? 'bg-gold text-black' :
-                          isActive ? 'bg-gold/15 text-gold border-2 border-gold/50' :
-                          'bg-zinc-900/60 text-zinc-700 border border-zinc-800/60'
+                          isDone
+                            ? 'bg-gold text-black'
+                            : isActive
+                              ? 'bg-gold/15 text-gold border-2 border-gold/50'
+                              : 'bg-zinc-900/60 text-zinc-700 border border-zinc-800/60'
                         }`}
                       >
                         {isDone ? <CheckCircle2 className="w-4 h-4" /> : <StepIcon className="w-3.5 h-3.5" />}
                       </motion.div>
-                      <span className={`text-[10px] mt-1.5 font-medium transition-colors duration-500 ${isDone ? 'text-gold' : isActive ? 'text-white' : 'text-zinc-700'}`}>
+                      <span
+                        className={`text-[10px] mt-1.5 font-medium transition-colors duration-500 ${
+                          isDone ? 'text-gold' : isActive ? 'text-white' : 'text-zinc-700'
+                        }`}
+                      >
                         {step.label}
                       </span>
                     </div>
@@ -728,22 +1309,19 @@ export default function FaceSearch() {
           )}
         </AnimatePresence>
 
-        {/* ═══ MAIN CARD ═══ */}
+        {/* Main Card */}
         <TiltCard className="w-full max-w-lg mx-auto" disabled={isComplete}>
           <motion.div
-            initial={{ opacity: 0, y: 25 }}
+            initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.4, duration: 0.7, ease: 'easeOut' }}
+            transition={{ delay: 0.25, duration: 0.6, ease: 'easeOut' }}
           >
-            <div className={`relative rounded-[28px] transition-all duration-700 ${isComplete ? 'opacity-50 grayscale-[50%]' : ''}`}>
-              {/* Card body */}
+            <div className="relative rounded-[28px] transition-all duration-500">
               <div className="relative bg-[#0a0a0a] rounded-[28px] p-5 md:p-8 overflow-hidden border border-zinc-800/40">
-                {/* Inner glow */}
                 <div className="absolute inset-0 bg-gradient-to-b from-gold/[0.02] to-transparent pointer-events-none rounded-[27px]" />
                 <div className="absolute inset-0 rounded-[27px] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] pointer-events-none" />
-                
+
                 <div className="relative space-y-5">
-                  {/* Label */}
                   <div>
                     <label className="block text-[10px] font-bold text-gray-600 mb-2.5 uppercase tracking-[0.25em]">
                       Event Code
@@ -760,7 +1338,7 @@ export default function FaceSearch() {
                           }
                         }}
                         placeholder="Enter your event code"
-                        className="w-full bg-[#050505] border border-zinc-800/60 rounded-xl px-4 py-3.5 text-white text-base focus:outline-none focus:border-gold/30 focus:shadow-[0_0_0_3px_rgba(255,215,0,0.04),0_0_25px_rgba(255,215,0,0.04)] transition-all placeholder:text-zinc-800 tracking-wide group-hover:border-zinc-700/80"
+                        className="w-full bg-[#050505] border border-zinc-800/60 rounded-xl px-4 py-3.5 text-white text-base focus:outline-none focus:border-gold/30 focus:shadow-[0_0_0_3px_rgba(255,215,0,0.04),0_0_25px_rgba(255,215,0,0.04)] transition-all placeholder:text-zinc-800 tracking-wide group-hover:border-zinc-700/80 disabled:opacity-60"
                         disabled={isProcessing || isComplete}
                       />
                       <AnimatePresence>
@@ -780,6 +1358,30 @@ export default function FaceSearch() {
                     </div>
                   </div>
 
+                  {/* Push opt-in toggle before scanning */}
+                  {!isComplete && (
+                    <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#050505] border border-zinc-800/60 cursor-pointer hover:border-gold/30 transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={pushOptIn}
+                        onChange={(e) => setPushOptIn(e.target.checked)}
+                        disabled={isProcessing}
+                        className="mt-0.5 h-4 w-4 rounded accent-[#d4af37] cursor-pointer"
+                      />
+                      <div className="text-left">
+                        <span className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                          <Bell className="w-3.5 h-3.5 text-gold" />
+                          Notify me when new photos arrive
+                        </span>
+                        <span className="block text-[11px] text-zinc-500 mt-0.5">
+                          {Capacitor.isNativePlatform()
+                            ? 'Receive an alert when the photographer uploads new batches. Your selfie vector stays strictly on this device.'
+                            : 'Saves your face vector on this device for instant new-batch checks (push alerts available on mobile app).'}
+                        </span>
+                      </div>
+                    </label>
+                  )}
+
                   {/* Error */}
                   <AnimatePresence>
                     {errorMsg && (
@@ -787,17 +1389,24 @@ export default function FaceSearch() {
                         initial={{ opacity: 0, y: -8, height: 0 }}
                         animate={{ opacity: 1, y: 0, height: 'auto' }}
                         exit={{ opacity: 0, y: -8, height: 0 }}
-                        className="p-3.5 bg-red-950/10 border border-red-900/10 rounded-xl text-red-400/70 text-sm flex items-start gap-2.5"
+                        className="p-3.5 bg-red-950/20 border border-red-900/30 rounded-xl text-red-400 text-sm flex items-start gap-2.5"
                       >
-                        <X className="w-4 h-4 mt-0.5 flex-shrink-0 opacity-50" />
+                        <X className="w-4 h-4 mt-0.5 flex-shrink-0 opacity-70" />
                         <span>{errorMsg}</span>
                       </motion.div>
                     )}
                   </AnimatePresence>
 
-                  <input type="file" accept="image/*" capture="user" ref={fileInputRef} className="hidden" onChange={handleFileCapture} />
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="user"
+                    ref={fileInputRef}
+                    className="hidden"
+                    onChange={handleFileCapture}
+                  />
 
-                  {/* CTA Button */}
+                  {/* CTA / Active Session Controls */}
                   {!isComplete ? (
                     <motion.button
                       whileTap={!isProcessing ? { scale: 0.97 } : {}}
@@ -806,10 +1415,14 @@ export default function FaceSearch() {
                       disabled={isProcessing || !eventId}
                       className="w-full relative overflow-hidden rounded-xl py-4 font-semibold text-base flex flex-col items-center justify-center disabled:cursor-not-allowed transition-all duration-300 gap-1"
                       style={{
-                        background: isProcessing ? 'linear-gradient(135deg, #0a0a0a, #0f0f0f)' : 'linear-gradient(135deg, #b8860b, #d4a017, #f0c040)',
+                        background: isProcessing
+                          ? 'linear-gradient(135deg, #0a0a0a, #0f0f0f)'
+                          : 'linear-gradient(135deg, #b8860b, #d4a017, #f0c040)',
                         color: isProcessing ? '#d4a017' : '#000',
                         opacity: !eventId ? 0.25 : 1,
-                        border: isProcessing ? '1px solid rgba(255,215,0,0.12)' : '1px solid rgba(255,215,0,0.3)',
+                        border: isProcessing
+                          ? '1px solid rgba(255,215,0,0.12)'
+                          : '1px solid rgba(255,215,0,0.3)',
                       }}
                     >
                       {isProcessing && (
@@ -821,108 +1434,158 @@ export default function FaceSearch() {
                       )}
                       <span className="flex items-center gap-2.5">
                         {status === 'idle' || status === 'error' ? (
-                          <><CameraIcon className="w-5 h-5" /> Take Selfie & Search</>
+                          <>
+                            <CameraIcon className="w-5 h-5" /> Take Selfie &amp; Search
+                          </>
                         ) : status === 'checking' ? (
-                          <><Loader2 className="w-5 h-5 animate-spin" /> Verifying Event...</>
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" /> Verifying Event...
+                          </>
                         ) : status === 'analyzing' ? (
-                          <><Sparkles className="w-5 h-5 text-gold" /> AI Processing Face...</>
+                          <>
+                            <Sparkles className="w-5 h-5 text-gold" /> AI Processing Face...
+                          </>
                         ) : (
-                          <><Sparkles className="w-5 h-5 animate-pulse" /> Finding your moments...</>
+                          <>
+                            <Sparkles className="w-5 h-5 animate-pulse" /> Finding your moments...
+                          </>
                         )}
                       </span>
                       {isProcessing && (
-                        <motion.span initial={{ opacity: 0 }} animate={{ opacity: 0.5 }} className="text-[11px] font-normal">
-                          {status === 'checking' ? 'Connecting to Yogi Studio servers...' : 
-                           status === 'analyzing' ? 'This may take a moment. Please wait...' : 
-                           'Scanning the event gallery...'}
+                        <motion.span
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 0.5 }}
+                          className="text-[11px] font-normal"
+                        >
+                          {status === 'checking'
+                            ? 'Connecting to Yogi Studio servers...'
+                            : status === 'analyzing'
+                              ? 'This may take a moment. Please wait...'
+                              : 'Scanning the event gallery...'}
                         </motion.span>
                       )}
                     </motion.button>
                   ) : (
-                    /* Completed state - elegant badge */
-                    <div className="w-full flex items-center justify-center gap-2.5 py-4 rounded-xl bg-[#050505] border border-zinc-800/40 text-green-500/80">
-                      <CheckCircle2 className="w-5 h-5" />
-                      <span className="font-medium text-sm">Search Complete</span>
+                    <div className="space-y-3">
+                      <div className="w-full flex items-center justify-between gap-2 px-4 py-3.5 rounded-xl bg-[#050505] border border-emerald-900/40 text-emerald-400">
+                        <div className="flex items-center gap-2.5">
+                          <CheckCircle2 className="w-5 h-5 flex-shrink-0" />
+                          <span className="font-medium text-sm">
+                            {isCheckingUpdates ? 'Checking for new photos...' : 'Saved on this device'}
+                          </span>
+                        </div>
+                        {activeSession?.pushToken && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-gold/10 text-gold border border-gold/20 flex items-center gap-1">
+                            <Bell className="w-3 h-3" /> Alerts On
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => runSilentManifestCheck(activeSession, { force: true })}
+                          disabled={isCheckingUpdates || !activeSession?.descriptor?.length}
+                          className="w-full py-2.5 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 text-gold ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+                          <span>{isCheckingUpdates ? 'Checking...' : 'Check for New Photos'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleRemoveFaceIndex}
+                          disabled={isRemovingIndex}
+                          className="w-full py-2.5 px-3 rounded-xl bg-red-950/30 hover:bg-red-900/40 border border-red-800/50 text-red-300 hover:text-white text-xs font-semibold transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                        >
+                          {isRemovingIndex ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>Remove Face Index</span>
+                        </button>
+                      </div>
                     </div>
                   )}
 
                   {/* Privacy pill */}
-                  <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 1.5 }} className="flex justify-center pt-1">
+                  <div className="flex justify-center pt-1">
                     <div className="flex items-center gap-1.5 bg-[#050505] rounded-full px-3.5 py-1.5 border border-zinc-900/80">
                       <Shield className="w-3 h-3 text-emerald-600/60" />
-                      <span className="text-[10px] text-zinc-600">Your selfie never leaves your device</span>
+                      <span className="text-[10px] text-zinc-600">
+                        Face vector stored locally on your device only
+                      </span>
                     </div>
-                  </motion.div>
+                  </div>
                 </div>
               </div>
             </div>
           </motion.div>
         </TiltCard>
 
-        {/* ═══ RESULTS ═══ */}
+        {/* Subtle status banner for silent batch check results */}
         <AnimatePresence>
-          {status === 'complete' && matchedPhotos.length > 0 && (
+          {updateBanner && (
             <motion.div
-              ref={resultsRef}
-              initial={{ opacity: 0, y: 60 }}
+              initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 1, ease: [0.22, 1, 0.36, 1] }}
-              className="w-full max-w-2xl mx-auto mt-12 scroll-mt-6"
+              exit={{ opacity: 0, y: -8 }}
+              className={`w-full max-w-lg mx-auto mt-4 px-4 py-3 rounded-xl border text-xs sm:text-sm flex items-center justify-between gap-3 ${
+                updateBanner.tone === 'success'
+                  ? 'bg-emerald-950/30 border-emerald-800/50 text-emerald-300'
+                  : updateBanner.tone === 'error'
+                    ? 'bg-red-950/30 border-red-800/50 text-red-300'
+                    : 'bg-zinc-900/70 border-zinc-800 text-zinc-300'
+              }`}
             >
-              {/* Decorative line */}
-              <motion.div
-                initial={{ scaleX: 0 }}
-                animate={{ scaleX: 1 }}
-                transition={{ duration: 1.2, delay: 0.2 }}
-                className="h-[1px] bg-gradient-to-r from-transparent via-gold/20 to-transparent mb-10 origin-center"
-              />
+              <span>{updateBanner.text}</span>
+              <button
+                type="button"
+                onClick={() => setUpdateBanner(null)}
+                className="text-current opacity-60 hover:opacity-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
-              {/* Results header */}
-              <div className="text-center mb-10">
-                <motion.div
-                  initial={{ scale: 0 }}
-                  animate={{ scale: 1 }}
-                  transition={{ type: 'spring', stiffness: 200, delay: 0.3 }}
-                  className="relative w-16 h-16 mx-auto mb-5"
-                >
-                  <motion.div animate={{ scale: [1, 1.5, 1], opacity: [0.15, 0, 0.15] }} transition={{ duration: 2.5, repeat: Infinity }}
-                    className="absolute inset-0 bg-gold/20 rounded-full" />
-                  <div className="relative w-full h-full bg-[#0a0a0a] rounded-full flex items-center justify-center border border-gold/15 shadow-[0_0_30px_rgba(255,215,0,0.06)]">
-                    <Heart className="w-7 h-7 text-gold" />
-                  </div>
-                </motion.div>
-                <motion.h2
-                  initial={{ opacity: 0, y: 15 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.4 }}
-                  className="text-2xl md:text-4xl font-serif text-white mb-3 tracking-tight"
-                >
-                  We found{' '}
-                  <motion.span
-                    initial={{ opacity: 0, scale: 3 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    transition={{ delay: 0.6, type: 'spring', stiffness: 150 }}
-                    className="text-transparent bg-clip-text bg-gradient-to-r from-gold to-amber-300 font-bold"
-                  >{matchedPhotos.length}</motion.span>
-                  {' '}of your moments
-                </motion.h2>
-                <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.8 }}
-                  className="text-zinc-600 text-sm italic tracking-wide">
-                  "Every smile, every glance — preserved forever."
-                </motion.p>
+        {/* Results */}
+        {status === 'complete' && matchedPhotos.length > 0 && (
+          <div ref={resultsRef} className="w-full max-w-2xl mx-auto mt-12 scroll-mt-6">
+            <div className="h-[1px] bg-gradient-to-r from-transparent via-gold/20 to-transparent mb-10" />
+
+            {/* Results header */}
+            <div className="text-center mb-10">
+              <div className="relative w-16 h-16 mx-auto mb-5">
+                <div className="relative w-full h-full bg-[#0a0a0a] rounded-full flex items-center justify-center border border-gold/15 shadow-[0_0_30px_rgba(255,215,0,0.06)]">
+                  <Heart className="w-7 h-7 text-gold" />
+                </div>
+              </div>
+              <h2 className="text-2xl md:text-4xl font-serif text-white mb-3 tracking-tight">
+                We found{' '}
+                <span className="text-transparent bg-clip-text bg-gradient-to-r from-gold to-amber-300 font-bold">
+                  {matchedPhotos.length}
+                </span>{' '}
+                of your moments
+              </h2>
+              <p className="text-zinc-600 text-sm italic tracking-wide">
+                &quot;Every smile, every glance — preserved forever.&quot;
+              </p>
+            </div>
+
+            {/* Download & Remove actions */}
+            <div className="flex flex-col items-center justify-center mb-8">
+              <div className="flex items-center gap-2 text-zinc-400 mb-5 bg-zinc-900/50 px-4 py-2 rounded-full border border-zinc-800/80 shadow-lg">
+                <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                <span className="text-xs font-medium tracking-wide">
+                  Hint: Remove photos that aren&apos;t yours before downloading
+                </span>
               </div>
 
-              {/* Download */}
-              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.9 }} className="flex flex-col items-center justify-center mb-8">
-                
-                <div className="flex items-center gap-2 text-zinc-400 mb-5 bg-zinc-900/50 px-4 py-2 rounded-full border border-zinc-800/80 shadow-lg">
-                  <Trash2 className="w-3.5 h-3.5 text-red-400" />
-                  <span className="text-xs font-medium tracking-wide">Hint: Remove photos that aren't yours before downloading</span>
-                </div>
-
-                <motion.button
-                  whileHover={{ scale: 1.03, boxShadow: '0 0 30px rgba(255,215,0,0.1)' }}
-                  whileTap={{ scale: 0.97 }}
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
                   onClick={handleDownloadAll}
                   disabled={downloadStatus !== 'idle'}
                   className="flex items-center gap-2.5 px-7 py-3 bg-[#0a0a0a] backdrop-blur-xl border border-zinc-800/60 rounded-full text-white font-medium hover:bg-gold hover:text-black hover:border-gold transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -931,119 +1594,269 @@ export default function FaceSearch() {
                     <div className="flex flex-col items-center justify-center w-full min-w-[200px] px-2 py-1">
                       <div className="flex items-center gap-2 mb-1.5">
                         <Loader2 className="w-4 h-4 animate-spin text-gold" />
-                        <span className="text-sm font-medium">Downloading {downloadProgress.current} / {downloadProgress.total}</span>
+                        <span className="text-sm font-medium">
+                          {downloadProgress.statusText
+                            ? downloadProgress.statusText
+                            : `Downloading ${downloadProgress.current} / ${downloadProgress.total}`}
+                        </span>
                       </div>
                       <div className="w-full bg-zinc-800 rounded-full h-1.5 overflow-hidden">
-                        <motion.div
-                          className="h-full bg-gold"
-                          initial={{ width: 0 }}
-                          animate={{ width: `${(downloadProgress.current / downloadProgress.total) * 100}%` }}
-                          transition={{ ease: 'linear', duration: 0.2 }}
+                        <div
+                          className="h-full bg-gold transition-all duration-200"
+                          style={{
+                            width: `${downloadProgress.total > 0 ? (downloadProgress.current / downloadProgress.total) * 100 : 0}%`,
+                          }}
                         />
                       </div>
                     </div>
                   ) : downloadStatus === 'done' ? (
-                    <><CheckCircle2 className="w-4 h-4 text-green-500" /><span>Memories Saved!</span></>
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-green-500" />
+                      <span>Memories Saved!</span>
+                    </>
                   ) : (
-                    <><Download className="w-4 h-4" /><span>Save All Memories</span></>
+                    <>
+                      <Download className="w-4 h-4" />
+                      <span>Save All Memories</span>
+                    </>
                   )}
-                </motion.button>
-              </motion.div>
+                </button>
 
-              {/* Masonry Gallery (JS Chunked to bypass Safari CSS columns bugs) */}
-              <div className="flex gap-1.5 md:gap-3 w-full">
-                {Array.from({ length: columnsCount }).map((_, colIdx) => (
-                  <div key={colIdx} className="flex-1 flex flex-col gap-1.5 md:gap-3">
-                    {matchedPhotos
-                      .map((url, idx) => ({ url, originalIdx: idx }))
-                      .filter((_, idx) => idx % columnsCount === colIdx)
-                      .map(({ url, originalIdx }) => (
-                        <motion.div
-                          key={originalIdx}
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          transition={{ delay: 0.6 + originalIdx * 0.07, duration: 0.6, ease: 'easeOut' }}
-                          className="w-full rounded-xl md:rounded-2xl overflow-hidden cursor-pointer group relative shadow-[0_4px_20px_rgba(0,0,0,0.4)]"
+                <button
+                  type="button"
+                  onClick={handleRemoveFaceIndex}
+                  disabled={isRemovingIndex}
+                  className="flex items-center gap-2 px-5 py-3 rounded-full bg-red-950/30 hover:bg-red-900/50 border border-red-800/50 text-red-300 hover:text-white text-sm font-medium transition-colors disabled:opacity-50"
+                >
+                  {isRemovingIndex ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-4 h-4" />
+                  )}
+                  <span>Remove Face Index</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Masonry Gallery (No staggered Framer Motion delays so scrolling large galleries is silky smooth) */}
+            <div className="flex gap-1.5 md:gap-3 w-full">
+              {Array.from({ length: columnsCount }).map((_, colIdx) => (
+                <div key={colIdx} className="flex-1 flex flex-col gap-1.5 md:gap-3">
+                  {matchedPhotos
+                    .map((url, idx) => ({ url, originalIdx: idx }))
+                    .filter((_, idx) => idx % columnsCount === colIdx)
+                    .map(({ url, originalIdx }) => {
+                      const displaySrc = getDisplayUrl(url);
+                      const isNewPhoto = newBadgeUrls.has(url);
+                      return (
+                        <div
+                          key={url}
+                          className="w-full rounded-xl md:rounded-2xl overflow-hidden cursor-pointer group relative shadow-[0_4px_20px_rgba(0,0,0,0.4)] transition-transform hover:scale-[1.01] duration-300 bg-zinc-950"
                           onClick={() => setSelectedImageIdx(originalIdx)}
                         >
-                          <img src={url} alt={`Photo ${originalIdx + 1}`} className="block w-full h-auto object-cover" />
-                          
+                          <img
+                            src={displaySrc}
+                            loading="lazy"
+                            decoding="async"
+                            alt={`Photo ${originalIdx + 1}`}
+                            className="block w-full h-auto object-cover"
+                            onError={(e) => {
+                              if (e.currentTarget.src !== url) {
+                                e.currentTarget.src = url;
+                              }
+                            }}
+                          />
+
                           {/* Hover overlay */}
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-400" />
-                          
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
+
                           {/* Expand icon */}
                           <div className="absolute bottom-3 right-3 opacity-0 group-hover:opacity-100 transition-all duration-300 translate-y-2 group-hover:translate-y-0">
                             <div className="w-9 h-9 bg-black/40 backdrop-blur-xl rounded-full flex items-center justify-center border border-white/10 shadow-lg">
                               <Search className="w-4 h-4 text-white" />
                             </div>
                           </div>
-                          
+
                           {/* Remove Photo */}
                           <div className="absolute top-2.5 right-2.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity duration-300">
-                            <button 
+                            <button
                               onClick={(e) => removePhoto(e, originalIdx)}
                               className="w-8 h-8 bg-black/60 hover:bg-red-500/80 backdrop-blur-xl text-white rounded-full flex items-center justify-center border border-white/10 transition-colors"
+                              aria-label="Remove photo"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
-                          
-                          {/* Counter */}
-                          <div className="absolute top-2.5 left-2.5 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
-                            <span className="text-[10px] bg-black/40 backdrop-blur-xl text-white/60 px-2.5 py-1 rounded-full border border-white/5 font-medium">
-                              {originalIdx + 1} / {matchedPhotos.length}
-                            </span>
-                          </div>
-                        </motion.div>
-                      ))}
-                  </div>
-                ))}
-              </div>
 
-              {/* Bottom branding & CTA */}
-              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 1.5 }} className="mt-10 text-center flex flex-col items-center">
-                <div className="w-full h-[1px] bg-gradient-to-r from-transparent via-zinc-800/60 to-transparent mb-6" />
-                
-                <AnimatePresence>
-                  {hasDownloaded && (
-                    <motion.div
-                      initial={{ opacity: 0, y: 20, height: 0 }}
-                      animate={{ opacity: 1, y: 0, height: 'auto' }}
-                      className="mb-8 overflow-hidden"
+                          {/* New badge or Counter */}
+                          {isNewPhoto ? (
+                            <div className="absolute top-2.5 left-2.5">
+                              <span className="text-[10px] font-bold uppercase tracking-wider bg-gold text-black px-2.5 py-0.5 rounded-full shadow-lg">
+                                New
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="absolute top-2.5 left-2.5 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
+                              <span className="text-[10px] bg-black/40 backdrop-blur-xl text-white/60 px-2.5 py-1 rounded-full border border-white/5 font-medium">
+                                {originalIdx + 1} / {matchedPhotos.length}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              ))}
+            </div>
+
+            {/* Bottom branding & CTA */}
+            <div className="mt-10 text-center flex flex-col items-center">
+              <div className="w-full h-[1px] bg-gradient-to-r from-transparent via-zinc-800/60 to-transparent mb-6" />
+
+              {allowShowAll && (
+                <div className="mb-8">
+                  <button
+                    onClick={handleShowAllImages}
+                    disabled={hasShownAll || isLoadingAll}
+                    className={`px-6 py-2.5 bg-zinc-900 border border-zinc-800 text-sm font-medium rounded-full transition-colors shadow-sm ${
+                      hasShownAll
+                        ? 'text-gray-600 opacity-50 grayscale cursor-not-allowed'
+                        : 'text-gray-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    {isLoadingAll ? (
+                      <div className="flex items-center justify-center gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin text-gold" />
+                        <span>Loading Photos...</span>
+                      </div>
+                    ) : (
+                      'Show All Event Images'
+                    )}
+                  </button>
+                </div>
+              )}
+
+              <AnimatePresence>
+                {hasDownloaded && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 20, height: 0 }}
+                    animate={{ opacity: 1, y: 0, height: 'auto' }}
+                    className="mb-8 overflow-hidden"
+                  >
+                    <h3 className="text-white font-serif text-xl md:text-2xl mb-4">Loved your photos?</h3>
+                    <button
+                      onClick={() => {
+                        window.scrollTo(0, 0);
+                        navigate('/');
+                      }}
+                      className="px-8 py-3 bg-gradient-to-r from-gold to-yellow-600 text-black font-medium rounded-full hover:scale-105 transition-all shadow-[0_0_30px_rgba(255,215,0,0.2)]"
                     >
-                      <h3 className="text-white font-serif text-xl md:text-2xl mb-4">Loved your photos?</h3>
-                      <button
-                        onClick={() => { window.scrollTo(0,0); navigate('/'); }}
-                        className="px-8 py-3 bg-gradient-to-r from-gold to-yellow-600 text-black font-medium rounded-full hover:scale-105 transition-all shadow-[0_0_30px_rgba(255,215,0,0.2)]"
-                      >
-                        Discover Yogi Studio
-                      </button>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                      Discover Yogi Studio
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
-                <p className="text-zinc-700 text-[11px] tracking-[0.15em] uppercase">Powered by Yogi Studio AI</p>
-              </motion.div>
-            </motion.div>
-          )}
-
-          {/* No matches */}
-          {status === 'complete' && matchedPhotos.length === 0 && (
-            <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
-              className="w-full max-w-lg mx-auto mt-10 text-center p-8 md:p-12 bg-[#080808] border border-zinc-900/60 rounded-3xl">
-              <div className="w-16 h-16 bg-zinc-900 rounded-full flex items-center justify-center mx-auto mb-4 border border-zinc-800">
-                <ImageIcon className="w-7 h-7 text-zinc-700" />
-              </div>
-              <h3 className="text-lg font-serif text-white mb-2">No matches found</h3>
-              <p className="text-gray-700 text-sm leading-relaxed max-w-xs mx-auto">
-                We couldn't find your face in this event. Try with better lighting or a clearer photo.
+              <p className="text-zinc-700 text-[11px] tracking-[0.15em] uppercase">
+                Powered by Yogi Studio AI
               </p>
-            </motion.div>
-          )}
-        </AnimatePresence>
+            </div>
+          </div>
+        )}
+
+        {/* No matches */}
+        {status === 'complete' && matchedPhotos.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="w-full max-w-lg mx-auto mt-10 text-center p-8 md:p-12 bg-[#080808] border border-zinc-900/60 rounded-3xl"
+          >
+            <div className="w-16 h-16 bg-zinc-900 rounded-full flex items-center justify-center mx-auto mb-4 border border-zinc-800">
+              <ImageIcon className="w-7 h-7 text-zinc-700" />
+            </div>
+            <h3 className="text-lg font-serif text-white mb-2">No matches found yet</h3>
+            <p className="text-gray-500 text-sm leading-relaxed max-w-xs mx-auto">
+              We haven&apos;t spotted your face in the photos uploaded so far. Keep this event saved to check future uploads automatically, or remove your face index to rescan.
+            </p>
+
+            <div className="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
+              {allowShowAll && (
+                <button
+                  onClick={handleShowAllImages}
+                  disabled={hasShownAll || isLoadingAll}
+                  className={`px-6 py-2.5 bg-zinc-800 border border-zinc-700 text-sm font-medium rounded-full transition-colors shadow-sm w-full sm:w-auto ${
+                    hasShownAll
+                      ? 'text-gray-500 opacity-50 grayscale cursor-not-allowed'
+                      : 'text-white hover:bg-zinc-700'
+                  }`}
+                >
+                  {isLoadingAll ? (
+                    <div className="flex items-center justify-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-white" />
+                      <span>Loading Photos...</span>
+                    </div>
+                  ) : (
+                    'View All Event Images'
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleRemoveFaceIndex}
+                disabled={isRemovingIndex}
+                className="px-6 py-2.5 rounded-full bg-red-950/40 hover:bg-red-900/50 border border-red-800/50 text-red-300 hover:text-white text-sm font-medium transition-colors w-full sm:w-auto flex items-center justify-center gap-2"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Remove Face Index</span>
+              </button>
+            </div>
+          </motion.div>
+        )}
       </div>
 
-      {/* ═══ FULLSCREEN LIGHTBOX ═══ */}
+      {/* Switch Event 1-Tap Confirmation Modal */}
+      <AnimatePresence>
+        {switchModal && (
+          <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 12 }}
+              className="w-full max-w-md bg-[#0e0e0e] border border-gold/30 rounded-3xl p-6 text-center shadow-2xl"
+            >
+              <div className="w-12 h-12 rounded-full bg-gold/10 border border-gold/30 flex items-center justify-center mx-auto mb-4">
+                <AlertTriangle className="w-6 h-6 text-gold" />
+              </div>
+              <h3 className="text-xl font-serif text-white mb-2">
+                Replace saved {switchModal.oldEventId} photos &amp; switch to {switchModal.newEventId}?
+              </h3>
+              <p className="text-zinc-400 text-sm mb-6 leading-relaxed">
+                This device keeps one active event at a time. Switching will clear your saved face index and cached photos for{' '}
+                <span className="text-white font-medium">{switchModal.oldEventId}</span>.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  onClick={handleCancelSwitchEvent}
+                  className="flex-1 py-3 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-sm font-medium transition-colors"
+                >
+                  Keep {switchModal.oldEventId}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmSwitchEvent}
+                  className="flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-gold to-amber-500 text-black text-sm font-bold hover:opacity-90 transition-opacity"
+                >
+                  Replace &amp; Switch
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Lightbox */}
       <AnimatePresence>
         {selectedImageIdx !== null && (
           <motion.div
@@ -1061,41 +1874,76 @@ export default function FaceSearch() {
                 {selectedImageIdx + 1} / {matchedPhotos.length}
               </span>
               <div className="flex items-center gap-3">
-                <motion.button initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                  className="p-2.5 bg-white/5 backdrop-blur-sm rounded-full text-white/60 hover:text-white hover:bg-white/10 transition-all border border-white/5"
+                <button
+                  disabled={isSingleDownloading}
+                  className="p-2.5 bg-white/5 backdrop-blur-sm rounded-full text-white/60 hover:text-white hover:bg-white/10 transition-all border border-white/5 disabled:opacity-50"
                   onClick={async (e) => {
                     e.stopPropagation();
-                    const url = matchedPhotos[selectedImageIdx];
-                    const blob = await applyWatermark(url);
-                    if (blob) {
-                      await saveFileHelper(blob, `${eventId}_Photo_${selectedImageIdx + 1}.jpg`, 'Yogi Studio Photo');
-                    } else {
-                      // Fallback if canvas fails
-                      const rawBlob = await fetch(url).then(r => r.blob());
-                      await saveFileHelper(rawBlob, `${eventId}_Photo_${selectedImageIdx + 1}.jpg`, 'Yogi Studio Photo');
+                    if (isSingleDownloading) return;
+                    setIsSingleDownloading(true);
+                    try {
+                      const remoteUrl = matchedPhotos[selectedImageIdx];
+                      const displayUrl = getDisplayUrl(remoteUrl);
+                      const blob = await applyWatermark(displayUrl, remoteUrl);
+                      if (blob) {
+                        await saveFileHelper(
+                          blob,
+                          `${eventId}_Photo_${selectedImageIdx + 1}.jpg`,
+                          'Yogi Studio Photo'
+                        );
+                      } else {
+                        const rawBlob = await fetch(remoteUrl).then((r) => r.blob());
+                        await saveFileHelper(
+                          rawBlob,
+                          `${eventId}_Photo_${selectedImageIdx + 1}.jpg`,
+                          'Yogi Studio Photo'
+                        );
+                      }
+                      Haptics.notification({ type: NotificationType.Success }).catch(() => {});
+                    } finally {
+                      setIsSingleDownloading(false);
                     }
-                    Haptics.notification({ type: NotificationType.Success }).catch(() => {});
-                  }}>
-                  <Download className="w-5 h-5" />
-                </motion.button>
-                <motion.button initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+                  }}
+                >
+                  {isSingleDownloading ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : (
+                    <Download className="w-5 h-5" />
+                  )}
+                </button>
+                <button
+                  disabled={isSingleDownloading}
                   className="p-2.5 bg-white/5 backdrop-blur-sm rounded-full text-white/60 hover:text-white hover:bg-white/10 transition-all border border-white/5"
-                  onClick={(e) => { e.stopPropagation(); setSelectedImageIdx(null); }}>
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedImageIdx(null);
+                  }}
+                >
                   <X className="w-5 h-5" />
-                </motion.button>
+                </button>
               </div>
             </div>
 
             {/* Navigation arrows */}
             {selectedImageIdx > 0 && (
-              <button className="absolute left-2 md:left-6 top-1/2 -translate-y-1/2 z-[60] p-2.5 md:p-3 bg-white/5 backdrop-blur-md rounded-full text-white/40 hover:text-white hover:bg-white/10 transition-all border border-white/5"
-                onClick={(e) => { e.stopPropagation(); setSelectedImageIdx(i => i - 1); }}>
+              <button
+                className="absolute left-2 md:left-6 top-1/2 -translate-y-1/2 z-[60] p-2.5 md:p-3 bg-white/5 backdrop-blur-md rounded-full text-white/40 hover:text-white hover:bg-white/10 transition-all border border-white/5"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedImageIdx((i) => i - 1);
+                }}
+              >
                 <ChevronLeft className="w-5 h-5 md:w-6 md:h-6" />
               </button>
             )}
             {selectedImageIdx < matchedPhotos.length - 1 && (
-              <button className="absolute right-2 md:right-6 top-1/2 -translate-y-1/2 z-[60] p-2.5 md:p-3 bg-white/5 backdrop-blur-md rounded-full text-white/40 hover:text-white hover:bg-white/10 transition-all border border-white/5"
-                onClick={(e) => { e.stopPropagation(); setSelectedImageIdx(i => i + 1); }}>
+              <button
+                className="absolute right-2 md:right-6 top-1/2 -translate-y-1/2 z-[60] p-2.5 md:p-3 bg-white/5 backdrop-blur-md rounded-full text-white/40 hover:text-white hover:bg-white/10 transition-all border border-white/5"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedImageIdx((i) => i + 1);
+                }}
+              >
                 <ChevronRight className="w-5 h-5 md:w-6 md:h-6" />
               </button>
             )}
@@ -1116,13 +1964,28 @@ export default function FaceSearch() {
                   minScale={1}
                   maxScale={5}
                   centerOnInit={true}
-                  doubleClick={{ mode: "zoomIn", step: 1.5 }}
+                  doubleClick={{ mode: 'zoomIn', step: 1.5 }}
                 >
-                  <TransformComponent wrapperStyle={{ width: "100%", height: "100%" }} contentStyle={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <TransformComponent
+                    wrapperStyle={{ width: '100%', height: '100%' }}
+                    contentStyle={{
+                      width: '100%',
+                      height: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
                     <img
-                      src={matchedPhotos[selectedImageIdx]}
+                      src={getDisplayUrl(matchedPhotos[selectedImageIdx])}
                       className="max-w-[100vw] max-h-[100vh] object-contain"
                       draggable={false}
+                      onError={(e) => {
+                        const fallback = matchedPhotos[selectedImageIdx];
+                        if (fallback && e.currentTarget.src !== fallback) {
+                          e.currentTarget.src = fallback;
+                        }
+                      }}
                     />
                   </TransformComponent>
                 </TransformWrapper>
@@ -1132,7 +1995,7 @@ export default function FaceSearch() {
         )}
       </AnimatePresence>
 
-      {/* ═══ POST-DOWNLOAD MODAL ═══ */}
+      {/* Post-Download Modal */}
       <AnimatePresence>
         {showPostDownloadModal && (
           <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
@@ -1140,12 +2003,12 @@ export default function FaceSearch() {
               initial={{ opacity: 0, scale: 0.9, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              transition={{ type: "spring", damping: 25, stiffness: 300 }}
+              transition={{ type: 'spring', damping: 25, stiffness: 300 }}
               className="relative w-full max-w-sm bg-gradient-to-b from-[#111] to-black border border-gold/30 rounded-3xl p-8 text-center shadow-[0_0_50px_rgba(255,215,0,0.15)] overflow-hidden"
             >
               <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-gold/10 via-transparent to-transparent pointer-events-none" />
-              
-              <button 
+
+              <button
                 onClick={() => setShowPostDownloadModal(false)}
                 className="absolute top-4 right-4 p-2 text-zinc-500 hover:text-white transition-colors z-10"
               >
@@ -1162,13 +2025,16 @@ export default function FaceSearch() {
               </p>
 
               <button
-                onClick={() => { window.scrollTo(0,0); navigate('/'); }}
+                onClick={() => {
+                  window.scrollTo(0, 0);
+                  navigate('/');
+                }}
                 className="w-full py-4 bg-gradient-to-r from-gold to-yellow-600 text-black font-semibold rounded-xl hover:scale-[1.02] transition-all shadow-[0_0_20px_rgba(255,215,0,0.2)] mb-3"
               >
                 Discover Yogi Studio
               </button>
-              
-              <button 
+
+              <button
                 onClick={() => setShowPostDownloadModal(false)}
                 className="text-zinc-500 text-xs font-medium uppercase tracking-widest hover:text-white transition-colors py-2"
               >
@@ -1180,7 +2046,8 @@ export default function FaceSearch() {
       </AnimatePresence>
 
       <img ref={imgRef} className="hidden" alt="" />
-      {/* ═══ LIVE AI CAMERA ASSISTANT ═══ */}
+
+      {/* Live AI Camera Assistant */}
       <AnimatePresence>
         {isCameraOpen && (
           <motion.div
@@ -1189,50 +2056,48 @@ export default function FaceSearch() {
             exit={{ opacity: 0, y: 100 }}
             className="fixed inset-0 z-[100] bg-black overflow-hidden flex flex-col"
           >
-            {/* Header */}
             <div className="absolute top-0 left-0 right-0 p-6 z-10 flex justify-between items-center bg-gradient-to-b from-black/80 to-transparent">
               <h2 className="text-white font-serif text-xl tracking-wide">Yogi Studio AI Selfie Assistant</h2>
-              <button onClick={closeCamera} className="w-10 h-10 rounded-full bg-white/10 flex items-center justify-center backdrop-blur-md">
+              <button
+                onClick={closeCamera}
+                className="w-10 h-10 rounded-full bg-white/10 flex items-center justify-center backdrop-blur-md"
+              >
                 <X className="w-5 h-5 text-white" />
               </button>
             </div>
-            
-            {/* Video Feed */}
+
             <div className="relative flex-1 w-full flex items-center justify-center bg-[#050505]">
-              <video 
-                ref={videoRef} 
+              <video
+                ref={videoRef}
                 className="absolute inset-0 w-full h-full object-cover"
                 style={{ transform: 'scaleX(-1)' }}
                 playsInline
                 muted
               />
-              
-              {/* Target Oval Overlay */}
+
               <div className="absolute inset-0 z-10 pointer-events-none flex flex-col items-center justify-center">
                 <div className="w-[85vw] max-w-[360px] h-[55vh] max-h-[450px] rounded-[150px] border-[3px] border-gold/40 shadow-[0_0_0_9999px_rgba(0,0,0,0.65)] relative overflow-hidden transition-all duration-300">
-                  {/* Scan line effect inside oval */}
                   <motion.div
                     animate={{ top: ['0%', '100%', '0%'] }}
                     transition={{ duration: 3, repeat: Infinity, ease: 'linear' }}
                     className="absolute left-0 right-0 h-[2px] bg-gold/50 z-20 shadow-[0_0_20px_rgba(255,215,0,0.8)]"
                   />
                 </div>
-                
-                {/* Feedback Text */}
+
                 <div className="absolute bottom-[10vh] left-0 right-0 flex flex-col items-center">
-                  <motion.div 
+                  <motion.div
                     animate={{ scale: cameraProgress === 100 ? [1, 1.1, 1] : 1 }}
                     className={`px-6 py-3.5 rounded-full backdrop-blur-md border shadow-2xl transition-colors duration-300 ${
-                      cameraProgress > 0 ? 'bg-green-500/20 border-green-500/50 text-green-400' 
-                      : 'bg-black/60 border-white/20 text-white'
+                      cameraProgress > 0
+                        ? 'bg-green-500/20 border-green-500/50 text-green-400'
+                        : 'bg-black/60 border-white/20 text-white'
                     }`}
                   >
                     <span className="font-medium text-lg tracking-wide">{cameraMsg}</span>
                   </motion.div>
-                  
-                  {/* Progress Bar */}
+
                   <div className="w-48 h-1.5 bg-black/50 rounded-full mt-6 overflow-hidden border border-white/10 relative">
-                    <motion.div 
+                    <motion.div
                       className="h-full bg-gradient-to-r from-amber-400 to-gold"
                       initial={{ width: 0 }}
                       animate={{ width: `${cameraProgress}%` }}
@@ -1245,17 +2110,31 @@ export default function FaceSearch() {
           </motion.div>
         )}
       </AnimatePresence>
-
     </div>
   );
 }
 
 function ScanFaceIcon(props) {
   return (
-    <svg {...props} xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M3 7V5a2 2 0 0 1 2-2h2" /><path d="M17 3h2a2 2 0 0 1 2 2v2" />
-      <path d="M21 17v2a2 2 0 0 1-2 2h-2" /><path d="M7 21H5a2 2 0 0 1-2-2v-2" />
-      <path d="M8 14s1.5 2 4 2 4-2 4-2" /><path d="M9 9h.01" /><path d="M15 9h.01" />
+    <svg
+      {...props}
+      xmlns="http://www.w3.org/2000/svg"
+      width="24"
+      height="24"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+      <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+      <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+      <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+      <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+      <path d="M9 9h.01" />
+      <path d="M15 9h.01" />
     </svg>
   );
 }

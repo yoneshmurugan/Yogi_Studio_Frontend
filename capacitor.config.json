@@ -9,6 +9,9 @@
     "FirebaseAuthentication": {
       "providers": ["phone"]
     },
+    "FirebaseMessaging": {
+      "presentationOptions": ["alert", "badge", "sound"]
+    },
     "StatusBar": {
       "overlaysWebView": true,
       "style": "DARK"

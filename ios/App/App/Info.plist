@@ -30,6 +30,16 @@
 				<string>com.googleusercontent.apps.956024111859-ecgkfpj422qvbql3gclmqho8bjthh857</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.yogistudio.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>com.yogistudio.app</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
@@ -43,6 +53,25 @@
 	<string>Yogi Studio needs permission to save the high-quality event photos directly to your camera roll.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Yogi Studio needs photo library access to allow you to upload selfies and save your event photos.</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+					<key>UISceneStoryboardFile</key>
+					<string>Main</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

@@ -1,4 +1,3 @@
-import React from 'react';
 import { motion } from 'framer-motion';
 import { ArrowLeft } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -21,7 +20,7 @@ export default function PrivacyPolicy() {
         </button>
 
         <h1 className="text-4xl sm:text-5xl font-serif text-white mb-6">Privacy Policy</h1>
-        <p className="text-sm text-silver/50 mb-12">Last Updated: June 25, 2026</p>
+        <p className="text-sm text-silver/50 mb-12">Last Updated: December 3, 2026</p>
 
         <div className="space-y-10 text-base leading-relaxed text-silver/80">
           <section>
@@ -68,9 +67,11 @@ export default function PrivacyPolicy() {
             <h2 className="text-2xl font-serif text-white mb-4">5. Face Data & Biometric Information</h2>
             <p className="mb-3">Our application utilizes facial recognition technology (AI Selfie Search) to help you quickly find your photos from a specific event. We are committed to ensuring the absolute privacy and security of your biometric data. Here is exactly how your Face Data is handled:</p>
             <ul className="list-disc pl-6 space-y-2 text-silver/70">
-              <li><strong>What face data is collected:</strong> When you use the "AI Search" feature, we capture a temporary live selfie from your device's camera. We process this image to generate a mathematical representation of your facial features (a facial vector or descriptor).</li>
-              <li><strong>Use of face data:</strong> The generated facial vector is used strictly for the sole purpose of comparing it against the pre-indexed facial vectors of the photographs within the specific event you are attending. This allows the app to instantly filter and display only the photos in which you appear.</li>
-              <li><strong>Storage and Retention:</strong> Your live selfie and the resulting facial vector are processed <strong>locally and temporarily</strong> in your device's active memory. They are <strong>never</strong> transmitted to, uploaded to, or stored on our servers or databases. The face data is instantly and permanently deleted from memory the moment the search is complete or the application is closed. We do not retain any face data.</li>
+              <li><strong>What face data is collected:</strong> When you use the &quot;AI Search&quot; feature, we capture a live selfie from your device&apos;s camera. Your raw selfie image is processed locally on your device to generate a mathematical representation of your facial features (a 1024-dimensional facial vector or descriptor), and the raw selfie image is immediately discarded from memory — it is never uploaded or saved.</li>
+              <li><strong>Use of face data:</strong> The generated facial vector is used strictly for the sole purpose of comparing it against the pre-indexed facial vectors of the photographs within the specific event you are attending. This allows the app to filter and display only the photos in which you appear, including newly uploaded photo batches during multi-day events.</li>
+              <li><strong>On-device storage and retention:</strong> Your facial vector and locally cached copies of your matched event photos are optionally retained <strong>only on your own device</strong> (via secure app preferences/local storage and device file cache) for <strong>one active event at a time</strong>. This lets you view your cached gallery immediately and check newly added photo batches without re-scanning your face. Your facial vector is <strong>never</strong> stored in our databases or persisted on our servers; during an active search request, the vector is transmitted transiently over encrypted HTTPS solely to match against the event index and is discarded immediately after matching.</li>
+              <li><strong>One-tap deletion &amp; switching events:</strong> You remain in full control of your on-device face data. Tapping the <strong>&quot;Remove Face Index&quot;</strong> button inside AI Search immediately deletes your saved facial vector from the device, purges all locally cached event photos, and unsubscribes your device from push notifications for that event. Scanning or switching to a different event code also prompts to erase the previous event&apos;s stored facial vector and cached photos.</li>
+              <li><strong>Event photo push notifications:</strong> If you opt in to receive notifications for new event uploads on mobile, only an anonymous device notification token (never your selfie or facial vector) is associated with that event code. Tapping <strong>&quot;Remove Face Index&quot;</strong> unsubscribes that token as well.</li>
               <li><strong>Sharing of face data:</strong> Your face data (selfie and facial vectors) is <strong>never</strong> shared with, sold to, or disclosed to any third parties, advertising networks, or external services under any circumstances.</li>
             </ul>
           </section>
