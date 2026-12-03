@@ -1,6 +1,9 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronLeft, ChevronRight, Camera, Calendar, Folder, FileImage, CheckCircle2, ArrowLeft, LogOut, AlertTriangle } from 'lucide-react';
+import {
+  ChevronLeft, ChevronRight, Camera, Calendar, Folder, FileImage, CheckCircle2,
+  ArrowLeft, LogOut, UserX, AlertTriangle, Heart, X, Save, Loader2, FolderCheck
+} from 'lucide-react';
 import WelcomeHeader from './WelcomeHeader';
 import FolderGrid from './FolderGrid';
 import PhotoGrid from './PhotoGrid';
@@ -10,9 +13,49 @@ import SelectionSummaryDrawer from './SelectionSummaryDrawer';
 import FinaliseModal from './FinaliseModal';
 import SuccessScreen from './SuccessScreen';
 import UndoToast from './UndoToast';
-import { Routes, Route, useNavigate, useParams, Navigate } from 'react-router-dom';
+import { Routes, Route, useNavigate, useParams, useSearchParams, Navigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { CUSTOMER_TOKEN_KEY, getValidCustomerToken, clearCustomerSession, customerFetch } from '../../lib/api';
+import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
+import { getAuth, deleteUser, signOut } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import {
+  CUSTOMER_TOKEN_KEY,
+  getValidCustomerToken,
+  clearCustomerSession,
+  customerFetch,
+  saveFolderProgress,
+} from '../../lib/api';
+
+const computeFolderSignature = (folder, selectedIds, rejectedIds, comments) => {
+  const photos = folder?.photos || [];
+  const sel = [];
+  const rej = [];
+  const com = [];
+  for (const p of photos) {
+    if (selectedIds.has(p.id)) sel.push(p.id);
+    if (rejectedIds.has(p.id)) rej.push(p.id);
+    const c = comments?.[p.id];
+    if (c && c.trim() !== '') com.push([p.id, c]);
+  }
+  return JSON.stringify([sel, rej, com]);
+};
+
+const formatSavedTimestamp = (iso) => {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+};
 
 export default function CustomerPortal() {
   return (
@@ -28,6 +71,8 @@ export default function CustomerPortal() {
 function CustomerPortalInner() {
   const navigate = useNavigate();
   const { eventId, folderId } = useParams();
+  const [searchParams] = useSearchParams();
+  const queryFolderId = searchParams.get('folderId');
   const queryClient = useQueryClient();
   const token = getValidCustomerToken();
   const isRedirectingRef = useRef(false);
@@ -36,7 +81,7 @@ function CustomerPortalInner() {
     if (isRedirectingRef.current) return;
     isRedirectingRef.current = true;
     localStorage.removeItem(CUSTOMER_TOKEN_KEY);
-    sessionStorage.setItem('redirectUrl', window.location.pathname);
+    sessionStorage.setItem('redirectUrl', `${window.location.pathname}${window.location.search}`);
     queryClient.clear();
     if (alertMessage) alert(alertMessage);
     navigate('/login', { replace: true });
@@ -53,84 +98,20 @@ function CustomerPortalInner() {
     retry: (failureCount, err) => err?.status !== 401 && failureCount < 1,
   });
 
-  const events = eventsData || [];
+  const events = useMemo(() => eventsData || [], [eventsData]);
   const error = queryError?.message || '';
 
-  const [activeEvent, setActiveEvent] = useState(null);
-  const [showSignoutModal, setShowSignoutModal] = useState(false);
+  const [eventOverrides, setEventOverrides] = useState({});
+  const activeEvent = useMemo(() => {
+    if (!eventId || events.length === 0) return null;
+    const base = events.find((e) => String(e.id) === String(eventId));
+    if (!base) return null;
+    const override = eventOverrides[String(base.id)];
+    return override ? { ...base, ...override } : base;
+  }, [eventId, events, eventOverrides]);
 
-  const handleSignout = () => {
-    clearCustomerSession(queryClient);
-    navigate('/');
-  };
-
-  const activeFolderId = folderId ? parseInt(folderId, 10) : null;
-  
-  // Global selection state (event-wide)
-  const [selectedIds, setSelectedIds]   = useState(new Set());
-  const [rejectedIds, setRejectedIds]   = useState(new Set());
-  const [comments, setComments]         = useState({});
-
-  // Load from local storage when activeEvent changes
-  const isFirstLoadRef = useRef(true);
-
-  // Load from backend when activeEvent changes
-  useEffect(() => {
-    if (activeEvent) {
-      isFirstLoadRef.current = true;
-      const initialSel = new Set(activeEvent.selectedPhotoIds || []);
-      const initialRej = new Set(activeEvent.rejectedPhotoIds || []);
-      const initialCom = activeEvent.photoComments || {};
-
-      // Merge with activeEvent data in case backend has legacy selections/comments
-      activeEvent.folders?.forEach(f => {
-        f.photos?.forEach(p => {
-          if (p.is_selected) initialSel.add(p.id);
-          if (p.comment) initialCom[p.id] = p.comment;
-        });
-      });
-
-      setSelectedIds(initialSel);
-      setRejectedIds(initialRej);
-      setComments(initialCom);
-    } else {
-      setSelectedIds(new Set());
-      setRejectedIds(new Set());
-      setComments({});
-    }
-  }, [activeEvent]);
-
-  // Debounced save to backend when selections change
-  const saveTimeoutRef = useRef(null);
-  useEffect(() => {
-    if (isFirstLoadRef.current) {
-      isFirstLoadRef.current = false;
-      return;
-    }
-
-    if (activeEvent) {
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      
-      saveTimeoutRef.current = setTimeout(() => {
-        customerFetch(`/customer/events/${activeEvent.id}/progress`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            selectedPhotoIds: [...selectedIds],
-            rejectedPhotoIds: [...rejectedIds],
-            photoComments: comments
-          })
-        }, token).catch((err) => {
-          if (err?.status === 401) {
-            handleSessionExpired('Your session has expired. Please sign in again to continue saving your progress.');
-            return;
-          }
-          console.error("Failed to sync progress:", err);
-        });
-      }, 2000);
-    }
-  }, [activeEvent, selectedIds, rejectedIds, comments, token, handleSessionExpired]);
-  
+  const [showCustomerDeleteConfirm, setShowCustomerDeleteConfirm] = useState(false);
+  const [isDeletingCustomer, setIsDeletingCustomer] = useState(false);
   const [lightboxIdx, setLightboxIdx]   = useState(null);  // null = closed
   const [drawerOpen, setDrawerOpen]     = useState(false);
   const [finaliseOpen, setFinaliseOpen] = useState(false);
@@ -140,36 +121,285 @@ function CustomerPortalInner() {
   const [undoToast, setUndoToast]       = useState({ visible: false, message: '', action: null });
   const undoTimerRef = useRef(null);
 
+  const handleCustomerLogout = async () => {
+    flushPendingProgress(false);
+    clearCustomerSession(queryClient);
+    try {
+      if (Capacitor.isNativePlatform()) {
+        await FirebaseAuthentication.signOut();
+      } else {
+        const auth = getAuth();
+        if (auth.currentUser) await signOut(auth);
+      }
+    } catch(e) { console.error("Sign out error", e); }
+    navigate('/');
+  };
+
+  const handleCustomerDeleteAccount = async () => {
+    try {
+      setIsDeletingCustomer(true);
+      if (Capacitor.isNativePlatform()) {
+        // Native deletion using Capacitor Firebase Auth
+        await FirebaseAuthentication.deleteUser();
+        clearCustomerSession(queryClient);
+        navigate('/');
+      } else {
+        // Web deletion using Firebase JS SDK
+        const auth = getAuth();
+        const user = auth.currentUser;
+        if (user) {
+          await deleteUser(user);
+          clearCustomerSession(queryClient);
+          navigate('/');
+        } else {
+          alert('Could not authenticate your session. Please sign out and log back in to delete your account.');
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Failed to delete account. You may need to sign out and log back in to verify your identity before deleting.');
+    } finally {
+      setIsDeletingCustomer(false);
+    }
+  };
+
+  const activeFolderId = folderId ?? queryFolderId ?? null;
+
+  // Global selection state (event-wide)
+  const [selectedIds, setSelectedIds]   = useState(new Set());
+  const [rejectedIds, setRejectedIds]   = useState(new Set());
+  const [comments, setComments]         = useState({});
+  const [folderProgress, setFolderProgress] = useState({});
+  const [savedFolderSnapshots, setSavedFolderSnapshots] = useState({});
+  const [savingFolderId, setSavingFolderId] = useState(null);
+  const [folderSaveError, setFolderSaveError] = useState('');
+  const [folderSaveNotice, setFolderSaveNotice] = useState('');
+  const [dirtyTick, setDirtyTick] = useState(0);
+
+  const isMountedRef = useRef(true);
+  const hasPendingProgressRef = useRef(false);
+  const saveTimeoutRef = useRef(null);
+  const latestSyncRef = useRef({
+    eventId: null,
+    selectedIds: new Set(),
+    rejectedIds: new Set(),
+    comments: {},
+    token: null,
+  });
+
+  useEffect(() => {
+    latestSyncRef.current = {
+      eventId: activeEvent?.id || null,
+      selectedIds,
+      rejectedIds,
+      comments,
+      token,
+    };
+  }, [activeEvent?.id, selectedIds, rejectedIds, comments, token]);
+
+  // Hydrate event state during render when activeEvent changes (avoids setState-in-effect cascades & flicker)
+  const [lastHydratedEventId, setLastHydratedEventId] = useState(null);
+  if ((activeEvent?.id || null) !== lastHydratedEventId) {
+    setLastHydratedEventId(activeEvent?.id || null);
+    if (!activeEvent) {
+      setSelectedIds(new Set());
+      setRejectedIds(new Set());
+      setComments({});
+      setFolderProgress({});
+      setSavedFolderSnapshots({});
+      setSubmitted(false);
+      setFolderSaveError('');
+      setFolderSaveNotice('');
+    } else {
+      const initialSel = new Set(activeEvent.selectedPhotoIds || []);
+      const initialRej = new Set(activeEvent.rejectedPhotoIds || []);
+      const initialCom = { ...(activeEvent.photoComments || {}) };
+
+      activeEvent.folders?.forEach((f) => {
+        f.photos?.forEach((p) => {
+          if (p.is_selected) initialSel.add(p.id);
+          if (p.comment && initialCom[p.id] === undefined) initialCom[p.id] = p.comment;
+        });
+      });
+
+      const initialProgress = activeEvent.folderProgress || {};
+      const initialSnapshots = {};
+      (activeEvent.folders || []).forEach((f) => {
+        const fid = String(f.id);
+        const fp = initialProgress[fid];
+        if (fp?.status === 'saved') {
+          const photos = f.photos || [];
+          const curSel = photos.filter((p) => initialSel.has(p.id)).length;
+          const curRej = photos.filter((p) => initialRej.has(p.id)).length;
+          if (fp.selectedCount === curSel && fp.rejectedCount === curRej) {
+            initialSnapshots[fid] = computeFolderSignature(f, initialSel, initialRej, initialCom);
+          } else {
+            initialSnapshots[fid] = '__UNSAVED_DIFF__';
+          }
+        }
+      });
+
+      setSelectedIds(initialSel);
+      setRejectedIds(initialRej);
+      setComments(initialCom);
+      setFolderProgress(initialProgress);
+      setSavedFolderSnapshots(initialSnapshots);
+      setSubmitted(false);
+      setFolderSaveError('');
+      setFolderSaveNotice('');
+    }
+  }
+
+  const cancelPendingProgress = useCallback(() => {
+    hasPendingProgressRef.current = false;
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+  }, []);
+
+  // Reset pending progress timer/ref when switching events
+  useEffect(() => {
+    cancelPendingProgress();
+  }, [activeEvent?.id, cancelPendingProgress]);
+
+  const flushPendingProgress = useCallback((isBackgroundOrUnmount = false) => {
+    if (!hasPendingProgressRef.current) return;
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    hasPendingProgressRef.current = false;
+
+    const {
+      eventId: evId,
+      selectedIds: curSel,
+      rejectedIds: curRej,
+      comments: curCom,
+      token: curToken,
+    } = latestSyncRef.current;
+
+    if (!evId || !curToken) return;
+
+    const bodyStr = JSON.stringify({
+      selectedPhotoIds: [...curSel],
+      rejectedPhotoIds: [...curRej],
+      photoComments: curCom,
+    });
+
+    const useKeepalive = Boolean(isBackgroundOrUnmount && bodyStr.length < 60000);
+
+    customerFetch(
+      `/customer/events/${evId}/progress`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyStr,
+        ...(useKeepalive ? { keepalive: true } : {}),
+      },
+      curToken
+    ).catch((err) => {
+      if (err?.status === 401 && isMountedRef.current) {
+        handleSessionExpired('Your session has expired. Please sign in again to continue saving your progress.');
+        return;
+      }
+      console.error('Failed to sync progress:', err);
+    });
+  }, [handleSessionExpired]);
+
+  // Debounced save to backend when user edits selections/comments
+  useEffect(() => {
+    if (dirtyTick === 0 || !activeEvent?.id) return;
+    hasPendingProgressRef.current = true;
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    saveTimeoutRef.current = setTimeout(() => {
+      flushPendingProgress(false);
+    }, 2000);
+  }, [dirtyTick, activeEvent?.id, flushPendingProgress]);
+
+  // Flush pending progress on visibilitychange (hidden) and component unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        flushPendingProgress(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      isMountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      flushPendingProgress(true);
+    };
+  }, [flushPendingProgress]);
+  
   // Redirect if no token or backend rejects expired token with 401
   useEffect(() => {
     if (!token) {
-      sessionStorage.setItem('redirectUrl', window.location.pathname);
+      sessionStorage.setItem('redirectUrl', `${window.location.pathname}${window.location.search}`);
       navigate('/login', { replace: true });
     } else if (queryError?.status === 401) {
       handleSessionExpired();
     }
   }, [token, queryError, navigate, handleSessionExpired]);
 
-  // Sync URL eventId with activeEvent
+  // Auto-navigate when single event or when ?folderId= query param is provided
   useEffect(() => {
-    if (events.length > 0) {
-      if (eventId) {
-        const ev = events.find(e => String(e.id) === String(eventId));
-        if (ev) setActiveEvent(ev);
-      } else if (events.length === 1) {
-        // Auto-navigate to the only event
-        navigate(`/client/photoselection/${events[0].id}`, { replace: true });
-      } else {
-        setActiveEvent(null);
+    if (events.length === 0) return;
+    if (eventId) {
+      if (activeEvent && !folderId && queryFolderId) {
+        const matchFolder = (activeEvent.folders || []).find((f) => String(f.id) === String(queryFolderId));
+        if (matchFolder) {
+          navigate(`/client/photoselection/${activeEvent.id}/folder/${matchFolder.id}`, { replace: true });
+        }
       }
+    } else if (events.length === 1) {
+      const target = queryFolderId
+        ? `/client/photoselection/${events[0].id}?folderId=${encodeURIComponent(queryFolderId)}`
+        : `/client/photoselection/${events[0].id}`;
+      navigate(target, { replace: true });
     }
-  }, [eventId, events, navigate]);
+  }, [eventId, activeEvent, folderId, queryFolderId, events, navigate]);
 
   // Derive current folder and photos
-  const folders = activeEvent?.folders || [];
+  const folders = useMemo(() => activeEvent?.folders || [], [activeEvent]);
   const allPhotos = folders.flatMap(f => f.photos || []);
-  const activeFolder = activeFolderId ? folders.find(f => f.id === activeFolderId) : null;
-  const currentFolderPhotos = activeFolder ? activeFolder.photos : [];
+  const activeFolder = activeFolderId ? folders.find(f => String(f.id) === String(activeFolderId)) : null;
+  const currentFolderPhotos = activeFolder ? (activeFolder.photos || []) : [];
+
+  const getFolderStatus = useCallback((folder) => {
+    if (!folder) return 'not_saved';
+    const fid = String(folder.id);
+    const fp = folderProgress?.[fid];
+    if (!fp || fp.status !== 'saved') return 'not_saved';
+    const savedSig = savedFolderSnapshots[fid];
+    const curSig = computeFolderSignature(folder, selectedIds, rejectedIds, comments);
+    if (savedSig && savedSig !== curSig) return 'unsaved_changes';
+    const photos = folder.photos || [];
+    const selCount = photos.filter((p) => selectedIds.has(p.id)).length;
+    const rejCount = photos.filter((p) => rejectedIds.has(p.id)).length;
+    if (!savedSig && (fp.selectedCount !== selCount || fp.rejectedCount !== rejCount)) {
+      return 'unsaved_changes';
+    }
+    return 'saved';
+  }, [folderProgress, savedFolderSnapshots, selectedIds, rejectedIds, comments]);
+
+  const folderStates = useMemo(() => {
+    const map = {};
+    folders.forEach((f) => {
+      map[String(f.id)] = getFolderStatus(f);
+    });
+    return map;
+  }, [folders, getFolderStatus]);
+
+  const savedFoldersCount = useMemo(
+    () => folders.filter((f) => folderStates[String(f.id)] === 'saved').length,
+    [folders, folderStates]
+  );
+  const unsavedChangesCount = useMemo(
+    () => folders.filter((f) => folderStates[String(f.id)] === 'unsaved_changes').length,
+    [folders, folderStates]
+  );
 
   const eventInfo = activeEvent ? {
     eventName: activeEvent.eventName,
@@ -197,61 +427,209 @@ function CustomerPortalInner() {
   };
 
   // ── Select (toggle) ───────────────────────────────────────────────────────
-  const handleToggleSelect = useCallback((id) => {
+  const handleToggleSelect = (id) => {
+    Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    setDirtyTick((t) => t + 1);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
-        showUndo('Photo unselected', () => setSelectedIds((s) => new Set([...s, id])));
+        showUndo('Photo unselected', () => {
+          setDirtyTick((t) => t + 1);
+          setSelectedIds((s) => new Set([...s, id]));
+        });
       } else {
         next.add(id);
         // Also remove from rejected if present
         setRejectedIds((r) => { const nr = new Set(r); nr.delete(id); return nr; });
-        showUndo('Photo selected', () => setSelectedIds((s) => { const ns = new Set(s); ns.delete(id); return ns; }));
+        showUndo('Photo selected', () => {
+          setDirtyTick((t) => t + 1);
+          setSelectedIds((s) => { const ns = new Set(s); ns.delete(id); return ns; });
+        });
       }
       return next;
     });
-  }, [showUndo]);
+  };
 
   // ── Comment (update) ───────────────────────────────────────────────────────
-  const handleUpdateComment = useCallback((id, text) => {
+  const handleUpdateComment = (id, text) => {
+    setDirtyTick((t) => t + 1);
     setComments(prev => ({ ...prev, [id]: text }));
-  }, []);
-  const handleToggleReject = useCallback((id) => {
+  };
+  const handleToggleReject = (id) => {
+    Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    setDirtyTick((t) => t + 1);
     setRejectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
-        showUndo('Photo un-rejected', () => setRejectedIds((r) => new Set([...r, id])));
+        showUndo('Photo un-rejected', () => {
+          setDirtyTick((t) => t + 1);
+          setRejectedIds((r) => new Set([...r, id]));
+        });
       } else {
         next.add(id);
         // Also remove from selected if present
         setSelectedIds((s) => { const ns = new Set(s); ns.delete(id); return ns; });
-        showUndo('Photo rejected', () => setRejectedIds((r) => { const nr = new Set(r); nr.delete(id); return nr; }));
+        showUndo('Photo rejected', () => {
+          setDirtyTick((t) => t + 1);
+          setRejectedIds((r) => { const nr = new Set(r); nr.delete(id); return nr; });
+        });
       }
       return next;
     });
-  }, [showUndo]);
+  };
 
   // ── Revert helpers for summary drawer ─────────────────────────────────────
-  const handleRevertSelect = useCallback((id) => {
+  const handleRevertSelect = (id) => {
+    setDirtyTick((t) => t + 1);
     setSelectedIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
-  }, []);
+  };
 
-  const handleRevertReject = useCallback((id) => {
+  const handleRevertReject = (id) => {
+    setDirtyTick((t) => t + 1);
     setRejectedIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
-  }, []);
+  };
+
+  // ── Per-Folder Save ───────────────────────────────────────────────────────
+  const handleSaveFolder = async (folderToSave) => {
+    if (!activeEvent?.id || !folderToSave || savingFolderId) return;
+
+    const fid = String(folderToSave.id);
+    const photos = folderToSave.photos || [];
+    const folderSelCount = photos.filter((p) => selectedIds.has(p.id)).length;
+    const folderRejCount = photos.filter((p) => rejectedIds.has(p.id)).length;
+    const currentSig = computeFolderSignature(folderToSave, selectedIds, rejectedIds, comments);
+
+    // Cancel any pending debounce so /progress does not race with atomic /save
+    cancelPendingProgress();
+
+    const payload = {
+      selectedPhotoIds: [...selectedIds],
+      rejectedPhotoIds: [...rejectedIds],
+      photoComments: comments,
+      folderName: folderToSave.name,
+      selectedCount: folderSelCount,
+      rejectedCount: folderRejCount,
+      totalCount: photos.length,
+    };
+
+    setSavingFolderId(fid);
+    setFolderSaveError('');
+    setFolderSaveNotice('');
+
+    try {
+      const data = await saveFolderProgress(activeEvent.id, folderToSave.id, payload, token);
+      Haptics.notification({ type: NotificationType.Success }).catch(() => {});
+
+      const existingFp = folderProgress?.[fid];
+      let nextProgress = { ...folderProgress };
+      if (data?.folderProgress && data.folderProgress[fid]?.status === 'saved') {
+        nextProgress = { ...folderProgress, ...data.folderProgress };
+      } else if (data?.folderProgress?.status === 'saved') {
+        nextProgress = { ...folderProgress, [fid]: data.folderProgress };
+      } else {
+        nextProgress = {
+          ...folderProgress,
+          [fid]: {
+            status: 'saved',
+            folderName: folderToSave.name,
+            savedAt: new Date().toISOString(),
+            selectedCount: folderSelCount,
+            rejectedCount: folderRejCount,
+            totalCount: photos.length,
+            revision: (existingFp?.revision || 0) + 1,
+            adminSeenAt: null,
+            adminDownloadedAt: null,
+          },
+        };
+      }
+
+      setFolderProgress(nextProgress);
+      setSavedFolderSnapshots((prev) => ({ ...prev, [fid]: currentSig }));
+      setEventOverrides((prev) => ({
+        ...prev,
+        [String(activeEvent.id)]: {
+          ...(prev[String(activeEvent.id)] || {}),
+          folderProgress: nextProgress,
+          selectedPhotoIds: payload.selectedPhotoIds,
+          rejectedPhotoIds: payload.rejectedPhotoIds,
+          photoComments: payload.photoComments,
+        },
+      }));
+      queryClient.setQueryData(['customer', 'events', token], (old) =>
+        Array.isArray(old)
+          ? old.map((e) =>
+              String(e.id) === String(activeEvent.id)
+                ? {
+                    ...e,
+                    folderProgress: nextProgress,
+                    selectedPhotoIds: payload.selectedPhotoIds,
+                    rejectedPhotoIds: payload.rejectedPhotoIds,
+                    photoComments: payload.photoComments,
+                  }
+                : e
+            )
+          : old
+      );
+
+      const wasUpdated = existingFp?.status === 'saved';
+      setFolderSaveNotice(
+        wasUpdated
+          ? `Changes saved & studio notified (${folderSelCount} selected)`
+          : `Folder saved & studio notified (${folderSelCount} selected)`
+      );
+    } catch (err) {
+      if (err?.status === 401) {
+        handleSessionExpired('Your session has expired. Please sign in again to save this folder.');
+        return;
+      }
+      setFolderSaveError(err?.message || 'Could not save folder. Please try again.');
+    } finally {
+      setSavingFolderId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!folderSaveNotice) return;
+    const t = setTimeout(() => setFolderSaveNotice(''), 3500);
+    return () => clearTimeout(t);
+  }, [folderSaveNotice]);
+
+  const handleBackToFolders = () => {
+    flushPendingProgress(false);
+    setFolderSaveError('');
+    setFolderSaveNotice('');
+    navigate(`/client/photoselection/${activeEvent.id}`);
+  };
+
+  const handleBackToEvents = () => {
+    flushPendingProgress(false);
+    setFolderSaveError('');
+    setFolderSaveNotice('');
+    navigate('/client/photoselection');
+  };
 
   // ── Finalise ──────────────────────────────────────────────────────────────
   const finaliseMutation = useMutation({
-    mutationFn: () => customerFetch(`/customer/events/${activeEvent.id}/submit-selections`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ selectedPhotoIds: [...selectedIds], photoComments: comments })
-    }, token),
+    mutationFn: () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      hasPendingProgressRef.current = false;
+      return customerFetch(`/customer/events/${activeEvent.id}/submit-selections`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ selectedPhotoIds: [...selectedIds], photoComments: comments })
+      }, token);
+    },
     onSuccess: () => {
       setSubmitted(true);
-      setActiveEvent(prev => ({ ...prev, status: 'awaiting_approval' }));
+      setEventOverrides((prev) => ({
+        ...prev,
+        [String(activeEvent.id)]: { ...(prev[String(activeEvent.id)] || {}), status: 'awaiting_approval' },
+      }));
       queryClient.invalidateQueries({ queryKey: ['customer', 'events'] });
     },
     onError: (err) => {
@@ -265,6 +643,7 @@ function CustomerPortalInner() {
   });
 
   const handleFinalise = () => {
+    Haptics.notification({ type: NotificationType.Success }).catch(() => {});
     setFinaliseOpen(false);
     finaliseMutation.mutate();
   };
@@ -276,7 +655,10 @@ function CustomerPortalInner() {
     }, token),
     onSuccess: () => {
       setSubmitted(false);
-      setActiveEvent(prev => ({ ...prev, status: 'selection_in_progress' }));
+      setEventOverrides((prev) => ({
+        ...prev,
+        [String(activeEvent.id)]: { ...(prev[String(activeEvent.id)] || {}), status: 'selection_in_progress' },
+      }));
       queryClient.invalidateQueries({ queryKey: ['customer', 'events'] });
     },
     onError: (err) => {
@@ -293,6 +675,20 @@ function CustomerPortalInner() {
     editResponseMutation.mutate();
   };
 
+  const handleSaveActiveFolder = () => {
+    if (activeFolder) {
+      handleSaveFolder(activeFolder);
+    }
+  };
+
+  const activeFolderFid = activeFolder ? String(activeFolder.id) : null;
+  const activeFolderStatus = activeFolderFid ? (folderStates[activeFolderFid] || 'not_saved') : 'not_saved';
+  const activeFolderProgress = activeFolderFid ? folderProgress?.[activeFolderFid] : null;
+  const activeFolderSelCount = currentFolderPhotos.filter((p) => selectedIds.has(p.id)).length;
+  const activeFolderRejCount = currentFolderPhotos.filter((p) => rejectedIds.has(p.id)).length;
+  const isSavingActiveFolder = Boolean(activeFolderFid && savingFolderId === activeFolderFid);
+  const activeFolderSavedTimeLabel = formatSavedTimestamp(activeFolderProgress?.savedAt);
+
   const validSelectedCount = [...selectedIds].filter(id => allPhotos.some(p => p.id === id)).length;
   const validRejectedCount = [...rejectedIds].filter(id => allPhotos.some(p => p.id === id)).length;
   const reviewedCount = validSelectedCount + validRejectedCount;
@@ -300,7 +696,7 @@ function CustomerPortalInner() {
   // ── Loading & Error States ────────────────────────────────────────────────
   if (!token || isLoading || queryError?.status === 401) {
     return (
-      <div className="min-h-screen bg-[#050505] flex items-center justify-center">
+      <div className="min-h-screen-safe bg-[#050505] flex items-center justify-center">
         <div className="w-6 h-6 border-2 border-gold/30 border-t-gold rounded-full animate-spin" />
       </div>
     );
@@ -312,23 +708,15 @@ function CustomerPortalInner() {
 
   if (isNoEvents) {
     return (
-      <div className="min-h-screen bg-[#050505] relative flex flex-col items-center justify-center p-6 text-center overflow-hidden">
+      <div className="min-h-screen-safe bg-[#050505] relative flex flex-col items-center justify-center p-6 pt-16 pb-[calc(6rem+env(safe-area-inset-bottom))] text-center overflow-hidden safe-top">
         {/* Background Effects */}
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] bg-gold/5 rounded-full blur-[100px] pointer-events-none" />
         
-        {/* Floating signout button */}
-        <button
-          onClick={() => setShowSignoutModal(true)}
-          className="absolute top-5 right-5 flex items-center gap-2 px-4 py-2 rounded-full bg-white/5 hover:bg-red-500/10 border border-white/10 hover:border-red-500/30 text-zinc-400 hover:text-red-400 transition-all text-sm"
-        >
-          <LogOut className="w-4 h-4" /> Sign Out
-        </button>
-
         <motion.div 
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.8 }}
-          className="relative z-10 glass rounded-3xl p-10 max-w-lg w-full border border-gold/10 shadow-2xl shadow-gold/5"
+          className="relative z-10 glass rounded-3xl p-8 sm:p-10 max-w-lg w-full border border-gold/10 shadow-2xl shadow-gold/5"
         >
           <div className="w-20 h-20 bg-gold/10 rounded-full flex items-center justify-center mx-auto mb-6 border border-gold/20">
             <Camera className="w-10 h-10 text-gold" />
@@ -347,55 +735,25 @@ function CustomerPortalInner() {
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
             <button 
               onClick={() => navigate('/')} 
-              className="inline-flex items-center gap-2 px-8 py-3.5 rounded-full bg-gold text-black font-medium tracking-wide uppercase text-sm hover:bg-gold-light transition-colors shadow-lg shadow-gold/20 cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 px-8 py-3.5 rounded-full bg-gold text-black font-medium tracking-wide uppercase text-sm hover:bg-gold-light transition-colors shadow-lg shadow-gold/20 cursor-pointer w-full sm:w-auto"
             >
               <ArrowLeft className="w-4 h-4" /> Return to Website
             </button>
             <button
-              onClick={() => setShowSignoutModal(true)}
-              className="inline-flex items-center gap-2 px-6 py-3.5 rounded-full border border-white/10 text-zinc-400 hover:text-red-400 hover:border-red-500/30 hover:bg-red-500/5 transition-all text-sm cursor-pointer"
+              onClick={handleCustomerLogout}
+              className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full border border-white/10 text-silver/70 hover:text-red-400 hover:border-red-500/30 hover:bg-red-500/5 transition-all text-sm cursor-pointer w-full sm:w-auto"
             >
               <LogOut className="w-4 h-4" /> Sign Out
             </button>
           </div>
         </motion.div>
-
-        {/* Signout Modal */}
-        <AnimatePresence>
-          {showSignoutModal && (
-            <motion.div
-              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-            >
-              <motion.div
-                initial={{ scale: 0.9, opacity: 0, y: 20 }}
-                animate={{ scale: 1, opacity: 1, y: 0 }}
-                exit={{ scale: 0.9, opacity: 0, y: 20 }}
-                transition={{ type: 'spring', stiffness: 300, damping: 25 }}
-                className="w-full max-w-sm bg-[#0f0f0f] border border-zinc-800 rounded-2xl p-8 text-center shadow-2xl"
-              >
-                <div className="w-14 h-14 mx-auto mb-5 bg-red-500/10 rounded-full flex items-center justify-center border border-red-500/20">
-                  <AlertTriangle className="w-7 h-7 text-red-400" />
-                </div>
-                <h3 className="text-xl font-semibold text-white mb-2">Sign Out?</h3>
-                <p className="text-zinc-500 text-sm mb-7 leading-relaxed">
-                  You will be signed out of your gallery portal.<br />You can log back in anytime with your phone number.
-                </p>
-                <div className="flex gap-3">
-                  <button onClick={() => setShowSignoutModal(false)} className="flex-1 py-2.5 rounded-xl border border-zinc-700 text-zinc-400 hover:text-white hover:border-zinc-500 transition-colors text-sm font-medium">Cancel</button>
-                  <button onClick={handleSignout} className="flex-1 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white transition-colors text-sm font-semibold">Yes, Sign Out</button>
-                </div>
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
       </div>
     );
   }
 
   if (error && !isNoEvents) {
     return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-6 text-center">
+      <div className="min-h-screen-safe bg-[#050505] flex flex-col items-center justify-center p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] text-center safe-top">
         <p className="text-red-400 mb-2 max-w-md">{error}</p>
         <p className="text-silver/50 text-xs mb-6 max-w-sm">
           Your photo selections remain safe. Please check your connection and try again, or sign out and log back in.
@@ -408,7 +766,7 @@ function CustomerPortalInner() {
             Try Again
           </button>
           <button 
-            onClick={handleSignout} 
+            onClick={handleCustomerLogout} 
             className="px-6 py-2.5 bg-white/10 hover:bg-white/15 rounded-lg text-white transition-colors cursor-pointer text-sm inline-flex items-center gap-2"
           >
             <LogOut className="w-4 h-4" /> Sign Out
@@ -419,7 +777,15 @@ function CustomerPortalInner() {
   }
 
   // ── Event Selection Screen ────────────────────────────────────────────────
-  if (events.length > 1 && !activeEvent) {
+  if (!activeEvent) {
+    if (events.length === 1) {
+      return (
+        <div className="min-h-screen-safe bg-[#050505] flex items-center justify-center">
+          <div className="w-8 h-8 border-4 border-gold border-t-transparent rounded-full animate-spin"></div>
+        </div>
+      );
+    }
+
     const containerVariants = {
       hidden: { opacity: 0 },
       show: {
@@ -433,7 +799,18 @@ function CustomerPortalInner() {
     };
 
     return (
-      <div className="min-h-screen bg-[#050505] relative flex flex-col items-center justify-start px-4 py-24 sm:py-32 overflow-hidden">
+      <div className="min-h-screen-safe bg-[#050505] relative flex flex-col items-center justify-start px-4 py-24 sm:py-32 overflow-hidden safe-top">
+        
+        {/* Customer Global Controls */}
+        <div className="absolute top-4 right-4 sm:top-8 sm:right-8 z-50 flex items-center gap-2">
+          <button onClick={() => setShowCustomerDeleteConfirm(true)} title="Delete Account" className="p-2 sm:p-2.5 rounded-full bg-red-500/10 text-red-500/80 hover:bg-red-500/20 hover:text-red-500 transition-colors backdrop-blur-md">
+            <UserX className="w-4 h-4 sm:w-5 sm:h-5" />
+          </button>
+          <button onClick={handleCustomerLogout} title="Logout" className="p-2 sm:p-2.5 rounded-full bg-white/5 text-silver/60 hover:bg-white/10 hover:text-white transition-colors backdrop-blur-md">
+            <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
+          </button>
+        </div>
+
         {/* Dynamic Animated Background Elements */}
         <motion.div 
           animate={{ scale: [1, 1.1, 1], opacity: [0.3, 0.5, 0.3] }}
@@ -446,14 +823,6 @@ function CustomerPortalInner() {
           className="absolute bottom-[-10%] right-[-10%] w-[50vw] h-[50vw] bg-white/5 blur-[100px] rounded-full pointer-events-none mix-blend-screen" 
         />
         
-        {/* Floating signout button */}
-        <button
-          onClick={() => setShowSignoutModal(true)}
-          className="absolute top-5 right-5 z-20 flex items-center gap-2 px-4 py-2 rounded-full bg-white/5 hover:bg-red-500/10 border border-white/10 hover:border-red-500/30 text-zinc-400 hover:text-red-400 transition-all text-sm"
-        >
-          <LogOut className="w-4 h-4" /> Sign Out
-        </button>
-
         {/* Top Icon / Avatar */}
         <motion.div 
           initial={{ opacity: 0, scale: 0.8, rotate: -10 }} 
@@ -505,7 +874,7 @@ function CustomerPortalInner() {
           animate="show"
           className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full max-w-5xl relative z-10"
         >
-          {events.map((ev, i) => {
+          {events.map((ev) => {
             const folderCount = ev.folders?.length || 0;
             const photoCount = ev.folders?.reduce((s, f) => s + (f.photos?.length || 0), 0) || 0;
             const isCompleted = ev.status === 'awaiting_approval' || ev.status === 'downloaded';
@@ -573,36 +942,6 @@ function CustomerPortalInner() {
             );
           })}
         </motion.div>
-
-        {/* Signout Modal */}
-        <AnimatePresence>
-          {showSignoutModal && (
-            <motion.div
-              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-            >
-              <motion.div
-                initial={{ scale: 0.9, opacity: 0, y: 20 }}
-                animate={{ scale: 1, opacity: 1, y: 0 }}
-                exit={{ scale: 0.9, opacity: 0, y: 20 }}
-                transition={{ type: 'spring', stiffness: 300, damping: 25 }}
-                className="w-full max-w-sm bg-[#0f0f0f] border border-zinc-800 rounded-2xl p-8 text-center shadow-2xl"
-              >
-                <div className="w-14 h-14 mx-auto mb-5 bg-red-500/10 rounded-full flex items-center justify-center border border-red-500/20">
-                  <AlertTriangle className="w-7 h-7 text-red-400" />
-                </div>
-                <h3 className="text-xl font-semibold text-white mb-2">Sign Out?</h3>
-                <p className="text-zinc-500 text-sm mb-7 leading-relaxed">
-                  You will be signed out of your gallery portal.<br />You can log back in anytime with your phone number.
-                </p>
-                <div className="flex gap-3">
-                  <button onClick={() => setShowSignoutModal(false)} className="flex-1 py-2.5 rounded-xl border border-zinc-700 text-zinc-400 hover:text-white hover:border-zinc-500 transition-colors text-sm font-medium">Cancel</button>
-                  <button onClick={handleSignout} className="flex-1 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white transition-colors text-sm font-semibold">Yes, Sign Out</button>
-                </div>
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
       </div>
     );
   }
@@ -610,7 +949,7 @@ function CustomerPortalInner() {
   // ── Main Portal ───────────────────────────────────────────────────────────
   if (!activeEvent) {
     return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-6 text-center">
+      <div className="min-h-screen-safe bg-[#050505] flex flex-col items-center justify-center p-6 text-center safe-top">
         <p className="text-silver/50 mb-2 text-lg">No active events found.</p>
         <p className="text-silver/30 text-sm">Please contact Yogi Studio if you believe this is an error.</p>
       </div>
@@ -630,57 +969,20 @@ function CustomerPortalInner() {
     );
   }
 
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.5 }}
-      className="min-h-screen bg-[#050505]"
+      className="min-h-screen-safe bg-[#050505]"
     >
       {/* Subtle top gradient ambient */}
       <div className="fixed top-0 left-0 right-0 h-64 bg-gradient-to-b from-gold/[0.03] to-transparent pointer-events-none z-0" />
 
-      <div className="relative z-10 px-4 md:px-8 lg:px-16 pt-16 pb-36 max-w-7xl mx-auto">
+      <div className="relative z-10 px-4 md:px-8 lg:px-16 pt-16 pb-[calc(9rem+env(safe-area-inset-bottom))] max-w-7xl mx-auto safe-top">
         
-        {/* Floating signout button */}
-        <button
-          onClick={() => setShowSignoutModal(true)}
-          className="fixed top-4 right-4 z-50 flex items-center gap-2 px-4 py-2 rounded-full bg-black/60 hover:bg-red-500/10 border border-white/10 hover:border-red-500/30 text-zinc-400 hover:text-red-400 transition-all text-sm backdrop-blur-sm"
-        >
-          <LogOut className="w-4 h-4" /> Sign Out
-        </button>
-
-        {/* Signout Modal */}
-        <AnimatePresence>
-          {showSignoutModal && (
-            <motion.div
-              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-            >
-              <motion.div
-                initial={{ scale: 0.9, opacity: 0, y: 20 }}
-                animate={{ scale: 1, opacity: 1, y: 0 }}
-                exit={{ scale: 0.9, opacity: 0, y: 20 }}
-                transition={{ type: 'spring', stiffness: 300, damping: 25 }}
-                className="w-full max-w-sm bg-[#0f0f0f] border border-zinc-800 rounded-2xl p-8 text-center shadow-2xl"
-              >
-                <div className="w-14 h-14 mx-auto mb-5 bg-red-500/10 rounded-full flex items-center justify-center border border-red-500/20">
-                  <AlertTriangle className="w-7 h-7 text-red-400" />
-                </div>
-                <h3 className="text-xl font-semibold text-white mb-2">Sign Out?</h3>
-                <p className="text-zinc-500 text-sm mb-7 leading-relaxed">
-                  You will be signed out of your gallery portal.<br />You can log back in anytime with your phone number.
-                </p>
-                <div className="flex gap-3">
-                  <button onClick={() => setShowSignoutModal(false)} className="flex-1 py-2.5 rounded-xl border border-zinc-700 text-zinc-400 hover:text-white hover:border-zinc-500 transition-colors text-sm font-medium">Cancel</button>
-                  <button onClick={handleSignout} className="flex-1 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white transition-colors text-sm font-semibold">Yes, Sign Out</button>
-                </div>
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
         {/* Event Header is always visible at the top */}
         <WelcomeHeader
           coupleName={eventInfo?.coupleName}
@@ -694,7 +996,7 @@ function CustomerPortalInner() {
         />
 
         <AnimatePresence mode="wait">
-          {!activeFolderId ? (
+          {!activeFolderId || !activeFolder ? (
             /* LEVEL 1: Folder Grid */
             <motion.div
               key="folder-grid"
@@ -705,7 +1007,7 @@ function CustomerPortalInner() {
             >
               {events.length > 1 && (
                 <button
-                  onClick={() => navigate(`/client/photoselection`)}
+                  onClick={handleBackToEvents}
                   className="flex items-center gap-2 text-silver/50 hover:text-white transition-colors mb-6 group"
                 >
                   <div className="w-8 h-8 rounded-full bg-white/5 flex items-center justify-center group-hover:bg-white/10 transition-colors">
@@ -714,10 +1016,18 @@ function CustomerPortalInner() {
                   <span className="text-sm font-medium">Back to Events</span>
                 </button>
               )}
-              <FolderGrid 
-                folders={folders} 
+              <FolderGrid
+                folders={folders}
                 customerProfileImage={activeEvent.customerProfileImage}
-                onSelectFolder={(id) => navigate(`/client/photoselection/${activeEvent.id}/folder/${id}`)} 
+                selectedIds={selectedIds}
+                rejectedIds={rejectedIds}
+                folderProgress={folderProgress}
+                folderStates={folderStates}
+                onSelectFolder={(id) => {
+                  setFolderSaveError('');
+                  setFolderSaveNotice('');
+                  navigate(`/client/photoselection/${activeEvent.id}/folder/${id}`);
+                }}
               />
             </motion.div>
           ) : (
@@ -731,8 +1041,8 @@ function CustomerPortalInner() {
             >
               {/* Back to folders button */}
               <button
-                onClick={() => navigate(`/client/photoselection/${activeEvent.id}`)}
-                className="flex items-center gap-2 text-silver/50 hover:text-white transition-colors mb-6 group"
+                onClick={handleBackToFolders}
+                className="flex items-center gap-2 text-silver/50 hover:text-white transition-colors mb-4 group"
               >
                 <div className="w-8 h-8 rounded-full bg-white/5 flex items-center justify-center group-hover:bg-white/10 transition-colors">
                   <ChevronLeft className="w-4 h-4" />
@@ -740,9 +1050,91 @@ function CustomerPortalInner() {
                 <span className="text-sm font-medium">Back to Folders</span>
               </button>
 
-              <div className="mb-6">
-                <h2 className="font-serif text-2xl text-white font-light mb-1">{activeFolder.name}</h2>
-                <p className="text-silver/40 text-sm">{currentFolderPhotos.length} Photos in this folder</p>
+              {/* Sticky Folder Save Bar */}
+              <div className="sticky top-[calc(3.75rem+env(safe-area-inset-top))] z-30 mb-6 rounded-2xl glass-strong border border-white/10 px-4 py-3.5 sm:px-5 sm:py-4 shadow-2xl shadow-black/40 backdrop-blur-xl">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-serif text-xl sm:text-2xl text-white font-light truncate">
+                        {activeFolder.name}
+                      </h2>
+                      <span className="text-silver/40 text-xs whitespace-nowrap">
+                        · {currentFolderPhotos.length} Photos
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-xs">
+                      <span className="inline-flex items-center gap-1 text-gold">
+                        <Heart className="w-3 h-3 fill-current" />
+                        {activeFolderSelCount} selected
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-red-400/90">
+                        <X className="w-3 h-3" strokeWidth={2.5} />
+                        {activeFolderRejCount} rejected
+                      </span>
+                      {activeFolderStatus === 'saved' && activeFolderSavedTimeLabel && (
+                        <span className="text-emerald-400/80 text-[11px]">
+                          · Saved {activeFolderSavedTimeLabel}
+                        </span>
+                      )}
+                      {activeFolderStatus === 'unsaved_changes' && (
+                        <span className="text-amber-300/90 text-[11px]">
+                          · Edited after last save
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {activeFolderStatus === 'saved' ? (
+                      <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs sm:text-sm font-medium">
+                        <FolderCheck className="w-4 h-4 text-emerald-400" />
+                        <span>Saved ✓</span>
+                        {activeFolderSavedTimeLabel && (
+                          <span className="hidden md:inline text-[11px] text-emerald-300/75">
+                            · {activeFolderSavedTimeLabel}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <motion.button
+                        type="button"
+                        onClick={handleSaveActiveFolder}
+                        disabled={isSavingActiveFolder}
+                        whileHover={!isSavingActiveFolder ? { scale: 1.02 } : {}}
+                        whileTap={!isSavingActiveFolder ? { scale: 0.97 } : {}}
+                        className={`inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed w-full sm:w-auto ${
+                          activeFolderStatus === 'unsaved_changes'
+                            ? 'bg-amber-400 hover:bg-amber-300 text-black shadow-lg shadow-amber-500/20'
+                            : 'gold-gradient text-black shadow-lg shadow-gold/20'
+                        }`}
+                      >
+                        {isSavingActiveFolder ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Saving...</span>
+                          </>
+                        ) : activeFolderStatus === 'unsaved_changes' ? (
+                          <>
+                            <Save className="w-4 h-4" />
+                            <span>Save Changes</span>
+                          </>
+                        ) : (
+                          <>
+                            <Save className="w-4 h-4" />
+                            <span>Save Folder</span>
+                          </>
+                        )}
+                      </motion.button>
+                    )}
+                  </div>
+                </div>
+
+                {folderSaveError && (
+                  <p className="mt-2 text-xs text-red-400">{folderSaveError}</p>
+                )}
+                {!folderSaveError && folderSaveNotice && (
+                  <p className="mt-2 text-xs text-emerald-400">{folderSaveNotice}</p>
+                )}
               </div>
 
               <PhotoGrid
@@ -794,6 +1186,9 @@ function CustomerPortalInner() {
         selectedCount={selectedIds.size}
         rejectedCount={rejectedIds.size}
         totalCount={eventInfo.totalPhotos}
+        savedFoldersCount={savedFoldersCount}
+        totalFoldersCount={folders.length}
+        unsavedChangesCount={unsavedChangesCount}
       />
 
       {/* Undo toast */}
@@ -803,6 +1198,16 @@ function CustomerPortalInner() {
         onUndo={handleUndo}
       />
 
+      {/* Customer Global Controls */}
+      <div className="fixed top-4 right-4 sm:top-6 sm:right-6 z-50 flex items-center gap-2">
+        <button onClick={() => setShowCustomerDeleteConfirm(true)} title="Delete Account" className="p-2 sm:p-2.5 rounded-full bg-red-500/10 text-red-500/80 hover:bg-red-500/20 hover:text-red-500 transition-colors backdrop-blur-md">
+          <UserX className="w-4 h-4 sm:w-5 sm:h-5" />
+        </button>
+        <button onClick={handleCustomerLogout} title="Logout" className="p-2 sm:p-2.5 rounded-full bg-white/5 text-silver/60 hover:bg-white/10 hover:text-white transition-colors backdrop-blur-md">
+          <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
+        </button>
+      </div>
+
       {/* Sticky action bar (Global) */}
       <StickyActionBar
         selectedCount={selectedIds.size}
@@ -811,6 +1216,69 @@ function CustomerPortalInner() {
         onOpenSummary={() => setDrawerOpen(true)}
         onFinalise={() => setFinaliseOpen(true)}
       />
+
+      {/* Delete Account Modal */}
+      <AnimatePresence>
+        {showCustomerDeleteConfirm && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowCustomerDeleteConfirm(false)}
+              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="relative bg-[#111] border border-red-500/20 rounded-2xl p-6 w-full max-w-md shadow-2xl"
+            >
+              <div className="flex items-center gap-4 text-red-500 mb-4">
+                <div className="w-12 h-12 rounded-full bg-red-500/10 flex items-center justify-center shrink-0">
+                  <UserX className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-serif text-white">Delete Customer Account</h3>
+                  <p className="text-sm text-silver/60">This action cannot be undone.</p>
+                </div>
+              </div>
+              
+              <div className="space-y-4 mb-8 text-silver/80 text-sm">
+                <p>Are you sure you want to permanently delete your account?</p>
+                <p className="text-red-400/80 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+                  <span>You will lose access to all your galleries immediately.</span>
+                </p>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  onClick={() => setShowCustomerDeleteConfirm(false)}
+                  disabled={isDeletingCustomer}
+                  className="flex-1 px-4 py-3 rounded-xl font-medium text-silver hover:text-white bg-white/5 hover:bg-white/10 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleCustomerDeleteAccount}
+                  disabled={isDeletingCustomer}
+                  className="flex-1 px-4 py-3 rounded-xl font-medium text-white bg-red-500/80 hover:bg-red-500 transition-colors flex items-center justify-center gap-2"
+                >
+                  {isDeletingCustomer ? (
+                    <>
+                      <div className="w-4 h-4 border-2 border-white/20 border-t-white rounded-full animate-spin" />
+                      Deleting...
+                    </>
+                  ) : (
+                    'Yes, Delete My Account'
+                  )}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 }

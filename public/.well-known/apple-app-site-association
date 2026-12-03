@@ -1,0 +1,32 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appIDs": [
+          "7C4RH6695J.com.yogistudio.app"
+        ],
+        "appID": "7C4RH6695J.com.yogistudio.app",
+        "paths": [
+          "/ai-search",
+          "/ai-search*",
+          "/client/photoselection/*"
+        ],
+        "components": [
+          {
+            "/": "/ai-search",
+            "comment": "Matches /ai-search and /ai-search?eventId=..."
+          },
+          {
+            "/": "/ai-search*",
+            "comment": "Matches /ai-search and any subpaths"
+          },
+          {
+            "/": "/client/photoselection/*",
+            "comment": "Matches client photo selection deep links"
+          }
+        ]
+      }
+    ]
+  }
+}

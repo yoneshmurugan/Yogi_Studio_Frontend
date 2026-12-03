@@ -1,5 +1,10 @@
 import { Routes, Route, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
+import { useEffect, useRef } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseMessaging } from '@capacitor-firebase/messaging';
+import { StatusBar } from '@capacitor/status-bar';
 import Navigation from './components/Navigation/Navigation';
 import LandingPage from './components/Landing/LandingPage';
 import TestimonialsPage from './components/Landing/TestimonialsPage';
@@ -11,6 +16,13 @@ import ProtectedRoute from './components/ProtectedRoute';
 import PrivacyPolicy from './components/Legal/PrivacyPolicy';
 import FaceSearch from './components/Customer/FaceSearch';
 import ContactCard from './components/ContactCard/ContactCard';
+import AppRedirectGate, { CONTINUE_IN_BROWSER_KEY } from './components/Customer/AppRedirectGate';
+import {
+  claimDeferredDeepLink,
+  markDeferredLinkClaimed,
+  normalizeInternalRoute,
+  parseDeepLinkToRoute,
+} from './lib/installReferrer';
 
 const pageTransition = {
   initial: { opacity: 0, y: 20 },
@@ -22,6 +34,152 @@ const pageTransition = {
 function App() {
   const location = useLocation();
   const navigate = useNavigate();
+  const currentRouteRef = useRef(`${location.pathname}${location.search || ''}`);
+  const lastDeepLinkRef = useRef({ route: null, at: 0 });
+
+  useEffect(() => {
+    currentRouteRef.current = `${location.pathname}${location.search || ''}`;
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return undefined;
+    let isMounted = true;
+    let backButtonHandle = null;
+
+    const handleBackButton = ({ canGoBack }) => {
+      if (!canGoBack || location.pathname === '/') {
+        CapacitorApp.exitApp();
+      } else {
+        navigate(-1);
+      }
+    };
+
+    CapacitorApp.addListener('backButton', handleBackButton)
+      .then((handle) => {
+        if (isMounted) {
+          backButtonHandle = handle;
+        } else {
+          handle.remove().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    // Hide the native status bar to make the app fully immersive
+    StatusBar.hide().catch(() => {});
+
+    return () => {
+      isMounted = false;
+      if (backButtonHandle) {
+        backButtonHandle.remove().catch(() => {});
+      }
+    };
+  }, [location.pathname, navigate]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return undefined;
+    let isMounted = true;
+    let appUrlOpenHandle = null;
+    let notifActionHandle = null;
+
+    const navigateToDeepLink = (route) => {
+      if (!isMounted || !route) return;
+      const now = Date.now();
+      if (
+        lastDeepLinkRef.current.route === route &&
+        now - lastDeepLinkRef.current.at < 1500
+      ) {
+        return;
+      }
+      if (currentRouteRef.current === route) return;
+      lastDeepLinkRef.current = { route, at: now };
+      navigate(route);
+    };
+
+    const resolvePushRoute = (event) => {
+      const notification = event?.notification || {};
+      const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+      const eventId = data.eventId ? String(data.eventId).trim() : '';
+
+      if (data.route) {
+        const normalized = normalizeInternalRoute(String(data.route));
+        if (normalized) {
+          if (eventId && normalized === '/ai-search') {
+            return `/ai-search?eventId=${encodeURIComponent(eventId)}`;
+          }
+          return normalized;
+        }
+      }
+
+      if (eventId) {
+        return `/ai-search?eventId=${encodeURIComponent(eventId)}`;
+      }
+
+      const rawLink = notification?.link || data.url;
+      if (rawLink) {
+        return parseDeepLinkToRoute(String(rawLink));
+      }
+
+      return null;
+    };
+
+    CapacitorApp.addListener('appUrlOpen', ({ url }) => {
+      const route = parseDeepLinkToRoute(url);
+      if (route) {
+        markDeferredLinkClaimed();
+        navigateToDeepLink(route);
+      }
+    })
+      .then((handle) => {
+        if (isMounted) {
+          appUrlOpenHandle = handle;
+        } else {
+          handle.remove().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    FirebaseMessaging.addListener('notificationActionPerformed', (event) => {
+      const route = resolvePushRoute(event);
+      if (route) navigateToDeepLink(route);
+    })
+      .then((handle) => {
+        if (isMounted) {
+          notifActionHandle = handle;
+        } else {
+          handle.remove().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    (async () => {
+      try {
+        const launch = await CapacitorApp.getLaunchUrl().catch(() => null);
+        const launchRoute = parseDeepLinkToRoute(launch?.url);
+        if (launchRoute) {
+          await markDeferredLinkClaimed();
+          navigateToDeepLink(launchRoute);
+          return;
+        }
+      } catch {
+        // Ignore launch URL read errors
+      }
+
+      const deferred = await claimDeferredDeepLink().catch(() => ({ route: null }));
+      if (deferred?.route) {
+        navigateToDeepLink(deferred.route);
+      }
+    })();
+
+    return () => {
+      isMounted = false;
+      if (appUrlOpenHandle) {
+        appUrlOpenHandle.remove().catch(() => {});
+      }
+      if (notifActionHandle) {
+        notifActionHandle.remove().catch(() => {});
+      }
+    };
+  }, [navigate]);
 
   const handleNavigateHome = () => {
     navigate('/');
@@ -37,6 +195,13 @@ function App() {
     if (role === 'admin') {
       navigate('/admin/overview');
     } else {
+      if (!Capacitor.isNativePlatform()) {
+        try {
+          sessionStorage.setItem(CONTINUE_IN_BROWSER_KEY, '1');
+        } catch {
+          // Ignore storage errors in private mode
+        }
+      }
       const redirectUrl = sessionStorage.getItem('redirectUrl');
       if (redirectUrl) {
         sessionStorage.removeItem('redirectUrl');
@@ -67,7 +232,18 @@ function App() {
               </ProtectedRoute>
             } 
           />
-          <Route path="/client/*" element={<CustomerPortal />} />
+          <Route
+            path="/client/*"
+            element={
+              location.pathname.startsWith('/client/photoselection/') ? (
+                <AppRedirectGate>
+                  <CustomerPortal />
+                </AppRedirectGate>
+              ) : (
+                <CustomerPortal />
+              )
+            }
+          />
           <Route path="/contact-card" element={<ContactCard />} />
         </Routes>
       ) : (
@@ -85,7 +261,14 @@ function App() {
               <Route path="/contact" element={<ContactPage />} />
               <Route path="/login" element={<LoginPage onLoginSuccess={handleLoginSuccess} onBack={handleNavigateHome} />} />
               <Route path="/privacy-policy" element={<PrivacyPolicy />} />
-              <Route path="/ai-search" element={<FaceSearch />} />
+              <Route
+                path="/ai-search"
+                element={
+                  <AppRedirectGate>
+                    <FaceSearch />
+                  </AppRedirectGate>
+                }
+              />
             </Routes>
           </motion.main>
         </AnimatePresence>

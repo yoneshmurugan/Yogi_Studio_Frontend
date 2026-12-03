@@ -1,12 +1,69 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { motion } from 'framer-motion';
-import { Upload, Camera, Loader2, CheckCircle2, AlertCircle, Trash2, Folder, ChevronDown, QrCode, Download, X, Share2, Edit2 } from 'lucide-react';
+import { Upload, Camera, Loader2, CheckCircle2, AlertCircle, Trash2, Folder, ChevronDown, QrCode, Download, X, Share2, Edit2, Bell } from 'lucide-react';
 import QRCodeStyling from 'qr-code-styling';
 import * as htmlToImage from 'html-to-image';
 import { ref, uploadBytes, getDownloadURL, uploadString, listAll, deleteObject } from 'firebase/storage';
 import { storage } from '../../lib/firebase';
 import { extractAllFaces } from '../../lib/faceApi';
+import { notifyAiEventGuests } from '../../lib/apiAi';
 import appStoreLogo from '../../assets/appstore.png';
+
+const WEBSITE_URL = (import.meta.env.VITE_WEBSITE_URL || 'https://www.yogidigitalstudio.in').replace(/\/+$/, '');
+const NO_CACHE_JSON_META = {
+  contentType: 'application/json',
+  cacheControl: 'no-cache, no-store, must-revalidate',
+};
+
+function generateId(prefix = 'id') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function extractFileNameFromUrl(photoUrl) {
+  try {
+    const clean = String(photoUrl || '').split('?')[0];
+    const decoded = decodeURIComponent(clean);
+    const parts = decoded.split('/');
+    return parts[parts.length - 1] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function createGzippedJsonBlob(buildPartsFn) {
+  const parts = buildPartsFn();
+  const blob = new Blob(parts, { type: 'application/json' });
+
+  if (typeof CompressionStream !== 'undefined') {
+    const stream = blob.stream().pipeThrough(new CompressionStream('gzip'));
+    const compressedBlob = await new Response(stream).blob();
+    return {
+      blob: compressedBlob,
+      metadata: {
+        contentType: 'application/json',
+        contentEncoding: 'gzip',
+      },
+    };
+  }
+
+  return {
+    blob,
+    metadata: {
+      contentType: 'application/json',
+    },
+  };
+}
+
+async function fetchJsonFromRef(storageRef) {
+  const url = await getDownloadURL(storageRef);
+  const separator = url.includes('?') ? '&' : '?';
+  const res = await fetch(`${url}${separator}cb=${Date.now()}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Failed to fetch ${storageRef.fullPath}`);
+  return await res.json();
+}
 
 export default function AIPhotoModel() {
   const [eventId, setEventId] = useState('');
@@ -14,21 +71,21 @@ export default function AIPhotoModel() {
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
   const [progress, setProgress] = useState({ current: 0, total: 0, currentAction: '' });
   const [errorMessage, setErrorMessage] = useState('');
+  const [completionSummary, setCompletionSummary] = useState(null);
   const [indexedEvents, setIndexedEvents] = useState([]);
   const [isLoadingEvents, setIsLoadingEvents] = useState(true);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [eventToDelete, setEventToDelete] = useState(null);
   const [qrEventId, setQrEventId] = useState(null);
-  const [showQrModal, setShowQrModal] = useState(false);
   const [eventToRename, setEventToRename] = useState(null);
   const [newEventId, setNewEventId] = useState('');
   const [isRenaming, setIsRenaming] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isDownloadingSmall, setIsDownloadingSmall] = useState(false);
   const [isDownloadingLarge, setIsDownloadingLarge] = useState(false);
-  
+  const [notifyStates, setNotifyStates] = useState({});
+
   const canvasRef = useRef(null);
-  const videoRef = useRef(null);
   const dropdownRef = useRef(null);
   const qrRef = useRef(null);
   const vipCardRef = useRef(null);
@@ -37,42 +94,42 @@ export default function AIPhotoModel() {
   // Initialize and update QR code
   useEffect(() => {
     if (qrEventId) {
+      const qrDataUrl = `${WEBSITE_URL}/ai-search?eventId=${encodeURIComponent(qrEventId)}`;
       if (!qrCodeInstance.current) {
         qrCodeInstance.current = new QRCodeStyling({
           width: 240,
           height: 240,
-          type: "svg",
+          type: 'svg',
           margin: 15,
-          data: `${window.location.origin}/ai-search?eventId=${qrEventId}`,
+          data: qrDataUrl,
           image: appStoreLogo,
           dotsOptions: {
-            color: "#0a0a0a", // Dark black
-            type: "rounded"
+            color: '#0a0a0a',
+            type: 'rounded',
           },
           cornersSquareOptions: {
-            color: "#d4af37", // Gold outer square
-            type: "extra-rounded"
+            color: '#d4af37',
+            type: 'extra-rounded',
           },
           cornersDotOptions: {
-            color: "#0a0a0a", // Dark dot inside gold square
-            type: "dot"
+            color: '#0a0a0a',
+            type: 'dot',
           },
           backgroundOptions: {
-            color: "#ffffff",
+            color: '#ffffff',
           },
           imageOptions: {
-            crossOrigin: "anonymous",
+            crossOrigin: 'anonymous',
             margin: 6,
-            imageSize: 0.35
-          }
+            imageSize: 0.35,
+          },
         });
       } else {
         qrCodeInstance.current.update({
-          data: `${window.location.origin}/ai-search?eventId=${qrEventId}`
+          data: qrDataUrl,
         });
       }
-      
-      // Give a tiny delay to ensure the div is rendered
+
       setTimeout(() => {
         if (qrRef.current) {
           qrRef.current.innerHTML = '';
@@ -93,102 +150,182 @@ export default function AIPhotoModel() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const fetchIndexedEvents = async () => {
+  const fetchIndexedEvents = useCallback(async () => {
     setIsLoadingEvents(true);
     try {
       const eventsRef = ref(storage, 'events');
       const result = await listAll(eventsRef);
       // folders is a reserved prefix for portfolio
       const validEvents = result.prefixes
-        .map(p => p.name)
-        .filter(name => name !== 'folders');
+        .map((p) => p.name)
+        .filter((name) => name !== 'folders');
 
       const eventsWithStats = await Promise.all(
         validEvents.map(async (eventName) => {
+          let photoCount;
+          let totalSizeBytes = null;
+          let updatedAt = null;
+          let batchCount = 0;
+          let format = 'legacy';
+
           try {
-            const indexRef = ref(storage, `events/${eventName}/face_index.json`);
-            const url = await getDownloadURL(indexRef);
-            const res = await fetch(url);
-            const data = await res.json();
-            
-            let allowShowAll = false;
+            const manifestData = await fetchJsonFromRef(ref(storage, `events/${eventName}/manifest.json`));
+            format = 'manifest';
+            batchCount = Array.isArray(manifestData.batches) ? manifestData.batches.length : 0;
+            photoCount =
+              typeof manifestData.totalPhotos === 'number'
+                ? manifestData.totalPhotos
+                : (manifestData.batches || []).reduce((sum, b) => sum + (b.photoCount || 0), 0);
+            totalSizeBytes = manifestData.totalSizeBytes || null;
+            updatedAt = manifestData.updatedAt || null;
+          } catch {
             try {
-              const configRef = ref(storage, `events/${eventName}/ai_config.json`);
-              const configUrl = await getDownloadURL(configRef);
-              const configRes = await fetch(configUrl);
-              const configData = await configRes.json();
-              allowShowAll = !!configData.allowShowAll;
-            } catch (e) {}
-            
-            return {
-              id: eventName,
-              photoCount: data.photos ? data.photos.length : 0,
-              totalSizeBytes: data.totalSizeBytes || null,
-              allowShowAll
-            };
-          } catch (e) {
-            return {
-              id: eventName,
-              photoCount: 0,
-              totalSizeBytes: null
-            };
+              const legacyData = await fetchJsonFromRef(ref(storage, `events/${eventName}/face_index.json`));
+              format = 'legacy';
+              photoCount = Array.isArray(legacyData.photos) ? legacyData.photos.length : 0;
+              totalSizeBytes = legacyData.totalSizeBytes || null;
+            } catch {
+              photoCount = 0;
+            }
           }
+
+          let allowShowAll;
+          try {
+            const configData = await fetchJsonFromRef(ref(storage, `events/${eventName}/ai_config.json`));
+            allowShowAll = !!configData.allowShowAll;
+          } catch {
+            allowShowAll = false;
+          }
+
+          return {
+            id: eventName,
+            photoCount,
+            totalSizeBytes,
+            allowShowAll,
+            updatedAt,
+            batchCount,
+            format,
+          };
         })
       );
+
       setIndexedEvents(eventsWithStats);
     } catch (err) {
       console.error('Error fetching indexed events:', err);
     } finally {
       setIsLoadingEvents(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchIndexedEvents();
-  }, []);
+  }, [fetchIndexedEvents]);
 
-  
   const toggleShowAll = async (eventName, currentVal) => {
     try {
       const configRef = ref(storage, `events/${eventName}/ai_config.json`);
       const newVal = !currentVal;
       const blob = new Blob([JSON.stringify({ allowShowAll: newVal })], { type: 'application/json' });
-      await uploadBytes(configRef, blob);
-      setIndexedEvents(prev => prev.map(ev => ev.id === eventName ? { ...ev, allowShowAll: newVal } : ev));
+      await uploadBytes(configRef, blob, NO_CACHE_JSON_META);
+      setIndexedEvents((prev) =>
+        prev.map((ev) => (ev.id === eventName ? { ...ev, allowShowAll: newVal } : ev))
+      );
     } catch (e) {
       console.error('Failed to toggle allowShowAll', e);
     }
   };
 
+  const handleNotifyGuests = async (targetEventId) => {
+    const cleanId = String(targetEventId || '').trim();
+    if (!cleanId) return;
+
+    setNotifyStates((prev) => ({
+      ...prev,
+      [cleanId]: { loading: true, sentCount: null, error: null },
+    }));
+
+    try {
+      const res = await notifyAiEventGuests(cleanId);
+      const sentCount = res?.sentCount ?? res?.sent ?? 0;
+      setNotifyStates((prev) => ({
+        ...prev,
+        [cleanId]: {
+          loading: false,
+          sentCount,
+          error: null,
+          message:
+            res?.message ||
+            `Notified ${sentCount} guest${sentCount === 1 ? '' : 's'}`,
+        },
+      }));
+    } catch (err) {
+      console.error('Failed to notify AI event guests:', err);
+      setNotifyStates((prev) => ({
+        ...prev,
+        [cleanId]: {
+          loading: false,
+          sentCount: null,
+          error: err.message || 'Failed to send notifications.',
+        },
+      }));
+    }
+  };
+
+  const deleteFolderObjects = async (storagePath) => {
+    const folderRef = ref(storage, storagePath);
+    const listResult = await listAll(folderRef).catch(() => ({ items: [] }));
+    await Promise.all(listResult.items.map((item) => deleteObject(item).catch(() => {})));
+  };
+
   const confirmDelete = async () => {
     if (!eventToDelete) return;
     setIsDeleting(true);
-    
+
     try {
+      const manifestRef = ref(storage, `events/${eventToDelete}/manifest.json`);
       const indexRef = ref(storage, `events/${eventToDelete}/face_index.json`);
+      const configRef = ref(storage, `events/${eventToDelete}/ai_config.json`);
+
       let folderToDelete = eventToDelete;
-      
+
       try {
-        const url = await getDownloadURL(indexRef);
-        const res = await fetch(url);
-        const data = await res.json();
-        if (data.originalEventId) {
-          folderToDelete = data.originalEventId;
+        const manifestData = await fetchJsonFromRef(manifestRef);
+        if (manifestData?.originalEventId) {
+          folderToDelete = manifestData.originalEventId;
         }
-      } catch (err) {
-        console.warn('Could not read index before deletion. Falling back to default folder.', err);
+      } catch {
+        try {
+          const legacyData = await fetchJsonFromRef(indexRef);
+          if (legacyData?.originalEventId) {
+            folderToDelete = legacyData.originalEventId;
+          }
+        } catch (err) {
+          console.warn('Could not read manifest/index before deletion. Falling back to event folder.', err);
+        }
       }
 
-      // 1. Delete the JSON index of the current event
-      await deleteObject(indexRef).catch(() => {});
-      
-      // 2. Delete all photos from the actual storage folder (could be the old folder if renamed)
-      const photosRef = ref(storage, `events/${folderToDelete}/photos`);
-      const listResult = await listAll(photosRef).catch(() => ({ items: [] }));
-      const deletePromises = listResult.items.map(item => deleteObject(item));
-      await Promise.all(deletePromises);
-      
-      // Refresh list
+      // Delete manifest, legacy index, and config
+      await Promise.all([
+        deleteObject(manifestRef).catch(() => {}),
+        deleteObject(indexRef).catch(() => {}),
+        deleteObject(configRef).catch(() => {}),
+      ]);
+
+      // Delete batch files (current and original folder if renamed)
+      await deleteFolderObjects(`events/${eventToDelete}/batches`);
+      if (folderToDelete !== eventToDelete) {
+        await deleteFolderObjects(`events/${folderToDelete}/batches`);
+      }
+
+      // Delete all photos from storage folder(s)
+      await deleteFolderObjects(`events/${folderToDelete}/photos`);
+      if (folderToDelete !== eventToDelete) {
+        await deleteFolderObjects(`events/${eventToDelete}/photos`);
+      }
+
+      // Delete any other stray root files under the event directory
+      await deleteFolderObjects(`events/${eventToDelete}`);
+
       await fetchIndexedEvents();
       setEventToDelete(null);
     } catch (err) {
@@ -202,36 +339,29 @@ export default function AIPhotoModel() {
 
   const handleDownloadQr = async (scale) => {
     if (!vipCardRef.current || !qrEventId) return;
-    
+
     if (scale === 1.5) setIsDownloadingSmall(true);
     else setIsDownloadingLarge(true);
-    
+
+    const originalSize = 240;
+    const massiveSize = 1440; // 6x for ultra crispness
+
     try {
-      // Temporarily bump the internal SVG resolution so html-to-image captures crisp paths
-      const originalSize = 240;
-      const massiveSize = 1440; // 6x the original for ultra crispness
       if (qrCodeInstance.current) {
         qrCodeInstance.current.update({ width: massiveSize, height: massiveSize });
       }
 
-      // Small delay to ensure the SVG rerenders and styles settle
-      await new Promise(r => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 250));
 
-      // 2. Take the screenshot with perfect CSS preservation
       const dataUrl = await htmlToImage.toPng(vipCardRef.current, {
         pixelRatio: scale,
         backgroundColor: '#0a0a0a',
         style: {
           transform: 'scale(1)',
-          transformOrigin: 'top left'
-        }
+          transformOrigin: 'top left',
+        },
       });
-      
-      // Restore QR Code size
-      if (qrCodeInstance.current) {
-        qrCodeInstance.current.update({ width: originalSize, height: originalSize });
-      }
-      
+
       const link = document.createElement('a');
       link.href = dataUrl;
       link.download = `${qrEventId}_VIP_Pass.png`;
@@ -240,6 +370,9 @@ export default function AIPhotoModel() {
       console.error('Error generating VIP card image:', err);
       alert('Failed to generate image. Safari users may need to try twice due to security restrictions.');
     } finally {
+      if (qrCodeInstance.current) {
+        qrCodeInstance.current.update({ width: originalSize, height: originalSize });
+      }
       setIsDownloadingSmall(false);
       setIsDownloadingLarge(false);
     }
@@ -248,29 +381,63 @@ export default function AIPhotoModel() {
   const handleRenameEvent = async () => {
     if (!eventToRename || !newEventId.trim() || eventToRename === newEventId.trim()) return;
     setIsRenaming(true);
-    
+
     const formattedNewId = newEventId.trim().replace(/\s+/g, '-').toLowerCase();
-    
+
     try {
-      // 1. Fetch old index
-      const oldIndexRef = ref(storage, `events/${eventToRename}/face_index.json`);
-      const url = await getDownloadURL(oldIndexRef);
-      const res = await fetch(url);
-      const data = await res.json();
-      
-      // 2. Preserve original storage folder so photos aren't orphaned
-      if (!data.originalEventId) {
-        data.originalEventId = eventToRename;
+      let renamedSomething = false;
+
+      // 1. Migrate manifest.json if present
+      const oldManifestRef = ref(storage, `events/${eventToRename}/manifest.json`);
+      try {
+        const manifestData = await fetchJsonFromRef(oldManifestRef);
+        if (!manifestData.originalEventId) {
+          manifestData.originalEventId = eventToRename;
+        }
+        manifestData.eventId = formattedNewId;
+        manifestData.updatedAt = new Date().toISOString();
+
+        const newManifestRef = ref(storage, `events/${formattedNewId}/manifest.json`);
+        await uploadString(newManifestRef, JSON.stringify(manifestData), 'raw', NO_CACHE_JSON_META);
+        await deleteObject(oldManifestRef).catch(() => {});
+        renamedSomething = true;
+      } catch {
+        // Not a manifest event or manifest missing
       }
-      data.eventId = formattedNewId;
-      
-      // 3. Upload to new folder
-      const newIndexRef = ref(storage, `events/${formattedNewId}/face_index.json`);
-      await uploadString(newIndexRef, JSON.stringify(data), 'raw', { contentType: 'application/json' });
-      
-      // 4. Delete old index
-      await deleteObject(oldIndexRef).catch(() => {});
-      
+
+      // 2. Migrate legacy face_index.json if present
+      const oldIndexRef = ref(storage, `events/${eventToRename}/face_index.json`);
+      try {
+        const legacyData = await fetchJsonFromRef(oldIndexRef);
+        if (!legacyData.originalEventId) {
+          legacyData.originalEventId = eventToRename;
+        }
+        legacyData.eventId = formattedNewId;
+
+        const newIndexRef = ref(storage, `events/${formattedNewId}/face_index.json`);
+        const { blob, metadata } = await createGzippedJsonBlob(() => [JSON.stringify(legacyData)]);
+        await uploadBytes(newIndexRef, blob, metadata);
+        await deleteObject(oldIndexRef).catch(() => {});
+        renamedSomething = true;
+      } catch {
+        // Legacy face_index.json not present
+      }
+
+      if (!renamedSomething) {
+        throw new Error('Could not find manifest.json or face_index.json to rename.');
+      }
+
+      // 3. Migrate ai_config.json if present
+      const oldConfigRef = ref(storage, `events/${eventToRename}/ai_config.json`);
+      try {
+        const configData = await fetchJsonFromRef(oldConfigRef);
+        const newConfigRef = ref(storage, `events/${formattedNewId}/ai_config.json`);
+        await uploadString(newConfigRef, JSON.stringify(configData), 'raw', NO_CACHE_JSON_META);
+        await deleteObject(oldConfigRef).catch(() => {});
+      } catch {
+        // Config optional
+      }
+
       await fetchIndexedEvents();
       setEventToRename(null);
       setNewEventId('');
@@ -282,18 +449,17 @@ export default function AIPhotoModel() {
     }
   };
 
-  const handleShareLink = async (eventId) => {
-    const link = `${window.location.origin}/ai-search?eventId=${eventId}`;
-    const text = `Find your photos from ${eventId}!\n\nOption 1: Click the link below and take a selfie.\nOption 2: Go to yogidigitalstudio.in and enter "${eventId}" as the Event Code.\n\nYogi Studio AI will instantly find and deliver all your photos!\n\n${link}`;
-    
-    // Check if the device is mobile. Desktop share APIs are notoriously buggy on Windows.
+  const handleShareLink = async (targetEventId) => {
+    const link = `${WEBSITE_URL}/ai-search?eventId=${encodeURIComponent(targetEventId)}`;
+    const text = `Find your photos from ${targetEventId}!\n\nOption 1: Click the link below and take a selfie.\nOption 2: Go to yogidigitalstudio.in and enter "${targetEventId}" as the Event Code.\n\nYogi Studio AI will instantly find and deliver all your photos!\n\n${link}`;
+
     const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
     try {
       if (isMobile && navigator.share) {
         await navigator.share({
           title: 'Your Event Photos',
-          text: text
+          text,
         });
       } else {
         await navigator.clipboard.writeText(text);
@@ -314,6 +480,10 @@ export default function AIPhotoModel() {
   const handleFileChange = (e) => {
     if (e.target.files) {
       setFiles(Array.from(e.target.files));
+      if (status === 'complete' || status === 'error') {
+        setStatus('idle');
+        setCompletionSummary(null);
+      }
     }
   };
 
@@ -321,12 +491,13 @@ export default function AIPhotoModel() {
   const processImageToCanvas = (file) => {
     return new Promise((resolve, reject) => {
       const img = new Image();
+      const objectUrl = URL.createObjectURL(file);
       img.onload = () => {
-        const canvas = document.createElement('canvas'); // Create unique memory canvas
+        URL.revokeObjectURL(objectUrl);
+        const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
-        
-        // Restore to 2048px (4K/DSLR handling) to prevent low-resolution embedding collapse
-        // Blurry/downscaled faces produce generic math vectors, leading to false positives.
+
+        // 2048px preserves high-resolution embedding quality for DSLR group photos
         const MAX_DIM = 2048;
         let width = img.width;
         let height = img.height;
@@ -342,16 +513,49 @@ export default function AIPhotoModel() {
         canvas.width = width;
         canvas.height = height;
         ctx.drawImage(img, 0, 0, width, height);
-        
+
         resolve(canvas);
       };
-      img.onerror = reject;
-      img.src = URL.createObjectURL(file);
+      img.onerror = (err) => {
+        URL.revokeObjectURL(objectUrl);
+        reject(err);
+      };
+      img.src = objectUrl;
     });
   };
 
+  const uploadGzippedBatch = async (targetEventId, batchId, createdAt, photos) => {
+    const timestamp = Date.now();
+    const batchPath = `events/${targetEventId}/batches/${timestamp}_${batchId}.json.gz`;
+    const batchRef = ref(storage, batchPath);
+
+    // Stream JSON parts to stay safe with V8 memory limits on large batches
+    const { blob, metadata } = await createGzippedJsonBlob(() => {
+      const parts = [
+        `{"batchId":${JSON.stringify(batchId)},"createdAt":${JSON.stringify(createdAt)},"photos":[`,
+      ];
+      for (let i = 0; i < photos.length; i++) {
+        parts.push(JSON.stringify(photos[i]));
+        if (i < photos.length - 1) parts.push(',');
+      }
+      parts.push(']}');
+      return parts;
+    });
+
+    await uploadBytes(batchRef, blob, metadata);
+    const batchUrl = await getDownloadURL(batchRef);
+    return {
+      batchId,
+      path: batchPath,
+      url: batchUrl,
+      createdAt,
+      photoCount: photos.length,
+    };
+  };
+
   const handleStartProcessing = async () => {
-    if (!eventId) {
+    const cleanEventId = eventId.trim();
+    if (!cleanEventId) {
       setErrorMessage('Please enter a valid Event ID (e.g. WED_ERODE_2026)');
       return;
     }
@@ -361,114 +565,228 @@ export default function AIPhotoModel() {
     }
 
     setErrorMessage('');
+    setCompletionSummary(null);
     setStatus('processing');
-    setProgress({ current: 0, total: files.length, currentAction: 'Initializing AI Models...' });
+    setProgress({ current: 0, total: files.length, currentAction: 'Checking existing event manifest...' });
 
     try {
-      // 0. Fetch existing index if appending to an existing event
-      let existingPhotos = [];
-      let existingSizeBytes = 0;
+      let manifest = null;
+      let migratedLegacy = false;
+
+      // 0. Load existing manifest.json if present
       try {
-        const indexRef = ref(storage, `events/${eventId}/face_index.json`);
-        const url = await getDownloadURL(indexRef);
-        const res = await fetch(url);
-        const data = await res.json();
-        if (data && Array.isArray(data.photos)) {
-          existingPhotos = data.photos;
-        }
-        if (data && data.totalSizeBytes) {
-          existingSizeBytes = data.totalSizeBytes;
-        }
-      } catch (err) {
-        // Doesn't exist yet, which is fine
+        manifest = await fetchJsonFromRef(ref(storage, `events/${cleanEventId}/manifest.json`));
+      } catch {
+        manifest = null;
       }
 
-      const faceIndex = [...existingPhotos];
+      // 0b. If no manifest exists yet, migrate legacy face_index.json so Day-1 photos aren't lost
+      if (!manifest) {
+        try {
+          const legacyData = await fetchJsonFromRef(ref(storage, `events/${cleanEventId}/face_index.json`));
+          const legacyPhotos = Array.isArray(legacyData?.photos) ? legacyData.photos : [];
+          const legacyCreatedAt = new Date().toISOString();
+          const legacyBatches = [];
+          const legacyFileNames = [];
+
+          if (legacyPhotos.length > 0) {
+            setProgress({
+              current: 0,
+              total: files.length,
+              currentAction: `Migrating ${legacyPhotos.length} existing photos to batch manifest...`,
+            });
+            const normalizedLegacyPhotos = legacyPhotos.map((p) => {
+              const fileName = p.fileName || extractFileNameFromUrl(p.photoUrl) || generateId('legacy');
+              if (fileName) legacyFileNames.push(fileName);
+              return {
+                photoId: p.photoId || generateId('photo'),
+                fileName,
+                photoUrl: p.photoUrl,
+                indexedAt: p.indexedAt || legacyCreatedAt,
+                faceEmbeddings: (p.faceEmbeddings || []).map((desc) =>
+                  Array.from(desc).map((v) => parseFloat(Number(v).toFixed(4)))
+                ),
+              };
+            });
+
+            const legacyBatchMeta = await uploadGzippedBatch(
+              cleanEventId,
+              'legacy0',
+              legacyCreatedAt,
+              normalizedLegacyPhotos
+            );
+            legacyBatches.push(legacyBatchMeta);
+          }
+
+          manifest = {
+            eventId: cleanEventId,
+            ...(legacyData?.originalEventId ? { originalEventId: legacyData.originalEventId } : {}),
+            updatedAt: legacyCreatedAt,
+            totalPhotos: legacyPhotos.length,
+            totalSizeBytes: legacyData?.totalSizeBytes || 0,
+            processedFileNames: Array.from(new Set(legacyFileNames)),
+            batches: legacyBatches,
+          };
+          migratedLegacy = true;
+        } catch {
+          manifest = {
+            eventId: cleanEventId,
+            updatedAt: null,
+            totalPhotos: 0,
+            totalSizeBytes: 0,
+            processedFileNames: [],
+            batches: [],
+          };
+        }
+      }
+
+      const existingProcessedSet = new Set(manifest.processedFileNames || []);
+      const filesToProcess = files.filter((f) => !existingProcessedSet.has(f.name));
+      const skippedCount = files.length - filesToProcess.length;
+
+      if (filesToProcess.length === 0) {
+        if (migratedLegacy) {
+          const manifestRef = ref(storage, `events/${cleanEventId}/manifest.json`);
+          await uploadString(manifestRef, JSON.stringify(manifest), 'raw', NO_CACHE_JSON_META);
+          fetchIndexedEvents();
+        }
+        setStatus('complete');
+        setProgress({ current: files.length, total: files.length, currentAction: 'Done!' });
+        setCompletionSummary({
+          eventId: cleanEventId,
+          newlyIndexed: 0,
+          skipped: skippedCount,
+          zeroFaceCount: 0,
+        });
+        return;
+      }
+
+      const storageEventFolder = manifest.originalEventId || cleanEventId;
+      const batchPhotos = [];
+      const newlyProcessedFileNames = [];
       let newBytesUploaded = 0;
       let processedCount = 0;
+      let zeroFaceCount = 0;
 
-      // Process in parallel batches of 5 photos to max out GPU and Network
+      // Process in parallel batches of 5 photos to maximize GPU and Network throughput
       const BATCH_SIZE = 5;
-      
-      for (let i = 0; i < files.length; i += BATCH_SIZE) {
-        const batch = files.slice(i, i + BATCH_SIZE);
-        
-        setProgress({ 
-          current: processedCount, 
-          total: files.length, 
-          currentAction: `Processing batch ${Math.floor(i / BATCH_SIZE) + 1}...` 
+
+      for (let i = 0; i < filesToProcess.length; i += BATCH_SIZE) {
+        const chunk = filesToProcess.slice(i, i + BATCH_SIZE);
+
+        setProgress({
+          current: processedCount,
+          total: filesToProcess.length,
+          currentAction:
+            skippedCount > 0 && i === 0
+              ? `Skipping ${skippedCount} already-indexed photos. Processing batch 1...`
+              : `Processing batch ${Math.floor(i / BATCH_SIZE) + 1}...`,
         });
 
-        // Run entire batch in parallel
-        await Promise.all(batch.map(async (file) => {
-          // 1. Resize Image
-          const canvas = await processImageToCanvas(file);
-          
-          // 2. Extract Faces using local GPU
-          const faceDescriptors = await extractAllFaces(canvas);
-          
-          if (faceDescriptors.length > 0) {
-            // 3. Compress and Upload image to Firebase Storage
-            const compressedBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-            const imageRef = ref(storage, `events/${eventId}/photos/${file.name}`);
-            const uploadRes = await uploadBytes(imageRef, compressedBlob);
-            
-            newBytesUploaded += uploadRes.metadata.size;
-            const downloadUrl = await getDownloadURL(imageRef);
+        await Promise.all(
+          chunk.map(async (file) => {
+            const canvas = await processImageToCanvas(file);
+            const faceDescriptors = await extractAllFaces(canvas);
+            newlyProcessedFileNames.push(file.name);
 
-            // 4. Push to index (thread-safe array push)
-            faceIndex.push({
-              photoUrl: downloadUrl,
-              faceEmbeddings: faceDescriptors.map(desc => Array.from(desc).map(v => parseFloat(v.toFixed(4))))
+            if (faceDescriptors.length > 0) {
+              const compressedBlob = await new Promise((resolve) =>
+                canvas.toBlob(resolve, 'image/jpeg', 0.85)
+              );
+              const imageRef = ref(storage, `events/${storageEventFolder}/photos/${file.name}`);
+              const uploadRes = await uploadBytes(imageRef, compressedBlob);
+
+              newBytesUploaded += uploadRes.metadata?.size || compressedBlob.size || 0;
+              const downloadUrl = await getDownloadURL(imageRef);
+
+              batchPhotos.push({
+                photoId: generateId('photo'),
+                fileName: file.name,
+                photoUrl: downloadUrl,
+                indexedAt: new Date().toISOString(),
+                faceEmbeddings: faceDescriptors.map((desc) =>
+                  Array.from(desc).map((v) => parseFloat(v.toFixed(4)))
+                ),
+              });
+            } else {
+              zeroFaceCount += 1;
+            }
+
+            processedCount += 1;
+            setProgress({
+              current: processedCount,
+              total: filesToProcess.length,
+              currentAction: `Processed ${processedCount} / ${filesToProcess.length} new photos`,
             });
-          }
-          
-          processedCount++;
-          setProgress({ 
-            current: processedCount, 
-            total: files.length, 
-            currentAction: `Processed ${processedCount} / ${files.length} photos` 
-          });
-        }));
+          })
+        );
       }
 
-      // 5. Upload unified index JSON to Firebase Storage
-      setProgress({ current: files.length, total: files.length, currentAction: 'Finalizing Index...' });
-      const indexRef = ref(storage, `events/${eventId}/face_index.json`);
-      // Blob Streaming: Bypasses V8 memory limit for massive events
-      const parts = [];
-      parts.push(`{"eventId":${JSON.stringify(eventId)},"totalSizeBytes":${existingSizeBytes + newBytesUploaded},"photos":[`);
-
-      for (let i = 0; i < faceIndex.length; i++) {
-        parts.push(JSON.stringify(faceIndex[i]));
-        if (i < faceIndex.length - 1) {
-          parts.push(',');
-        }
+      const updatedBatches = [...(manifest.batches || [])];
+      if (batchPhotos.length > 0) {
+        setProgress({
+          current: filesToProcess.length,
+          total: filesToProcess.length,
+          currentAction: 'Compressing and uploading batch index...',
+        });
+        const batchId = generateId('b').replace(/-/g, '').slice(0, 12);
+        const batchCreatedAt = new Date().toISOString();
+        const batchEntry = await uploadGzippedBatch(
+          cleanEventId,
+          batchId,
+          batchCreatedAt,
+          batchPhotos
+        );
+        updatedBatches.push(batchEntry);
       }
-      parts.push(`]}`);
 
-      const blob = new Blob(parts, { type: 'application/json' });
-      
-      // Compress the massive JSON index using native browser CompressionStream (GZIP)
-      const stream = blob.stream().pipeThrough(new CompressionStream('gzip'));
-      const compressedBlob = await new Response(stream).blob();
-      
-      // Set contentEncoding to gzip so Firebase serves it with the correct HTTP headers,
-      // allowing standard fetch() to automatically decompress it on the fly!
-      await uploadBytes(indexRef, compressedBlob, { 
-        contentType: 'application/json',
-        contentEncoding: 'gzip'
+      setProgress({
+        current: filesToProcess.length,
+        total: filesToProcess.length,
+        currentAction: 'Updating event manifest...',
       });
 
+      const updatedManifest = {
+        eventId: cleanEventId,
+        ...(manifest.originalEventId ? { originalEventId: manifest.originalEventId } : {}),
+        updatedAt: new Date().toISOString(),
+        totalPhotos: (manifest.totalPhotos || 0) + batchPhotos.length,
+        totalSizeBytes: (manifest.totalSizeBytes || 0) + newBytesUploaded,
+        processedFileNames: Array.from(
+          new Set([...(manifest.processedFileNames || []), ...newlyProcessedFileNames])
+        ),
+        batches: updatedBatches,
+      };
+
+      const manifestRef = ref(storage, `events/${cleanEventId}/manifest.json`);
+      await uploadString(manifestRef, JSON.stringify(updatedManifest), 'raw', NO_CACHE_JSON_META);
+
       setStatus('complete');
-      setProgress({ current: files.length, total: files.length, currentAction: 'Done!' });
+      setProgress({ current: filesToProcess.length, total: filesToProcess.length, currentAction: 'Done!' });
+      setCompletionSummary({
+        eventId: cleanEventId,
+        newlyIndexed: batchPhotos.length,
+        skipped: skippedCount,
+        zeroFaceCount,
+      });
       fetchIndexedEvents();
-      
     } catch (err) {
       console.error(err);
       setStatus('error');
       setErrorMessage(err.message || 'An error occurred during processing.');
     }
+  };
+
+  const renderNotifyFeedback = (evId) => {
+    const info = notifyStates[evId];
+    if (!info || info.loading) return null;
+    if (info.error) {
+      return <span className="text-xs text-red-400">{info.error}</span>;
+    }
+    if (info.message) {
+      return <span className="text-xs text-emerald-400">{info.message}</span>;
+    }
+    return null;
   };
 
   return (
@@ -483,13 +801,13 @@ export default function AIPhotoModel() {
           AI Photo Model Indexer
         </h1>
         <p className="text-gray-400">
-          Upload event photos and process them using your local GPU (RTX 3050).
-          This extracts mathematical facial vectors for the Attendee Search feature.
+          Upload event photos and process them using your local GPU.
+          New uploads append incremental batches automatically without re-indexing existing filenames.
         </p>
       </div>
 
       <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-6">
-        {/* Hidden canvas for image resizing - must not be display:none for WebGL to read it */}
+        {/* Hidden canvas for image resizing */}
         <canvas ref={canvasRef} className="absolute opacity-0 pointer-events-none" style={{ zIndex: -100, top: 0, left: 0 }} />
 
         <div className="space-y-6">
@@ -508,7 +826,7 @@ export default function AIPhotoModel() {
                 className="w-full bg-black border border-zinc-800 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-gold transition-colors pr-10"
                 disabled={status === 'processing'}
               />
-              <button 
+              <button
                 type="button"
                 onClick={() => setIsDropdownOpen(!isDropdownOpen)}
                 className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-white"
@@ -516,34 +834,36 @@ export default function AIPhotoModel() {
                 <ChevronDown className={`w-4 h-4 transition-transform duration-200 ${isDropdownOpen ? 'rotate-180' : ''}`} />
               </button>
             </div>
-            
-            {/* Custom Dropdown */}
+
             {isDropdownOpen && indexedEvents.length > 0 && (
-              <motion.div 
+              <motion.div
                 initial={{ opacity: 0, y: -5 }}
                 animate={{ opacity: 1, y: 0 }}
                 className="absolute z-50 w-full mt-2 bg-[#0a0a0a] border border-zinc-800 rounded-xl shadow-2xl overflow-hidden max-h-60 overflow-y-auto"
               >
                 <div className="p-1.5">
                   {indexedEvents
-                    .filter(ev => ev.id.toLowerCase().includes(eventId.toLowerCase()))
+                    .filter((ev) => ev.id.toLowerCase().includes(eventId.toLowerCase()))
                     .map((event) => (
-                    <button
-                      key={event.id}
-                      type="button"
-                      onClick={() => {
-                        setEventId(event.id);
-                        setIsDropdownOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-zinc-800/50 transition-colors flex flex-col group"
-                    >
-                      <span className="text-white text-sm font-medium group-hover:text-gold transition-colors">{event.id}</span>
-                      <span className="text-xs text-zinc-500">{event.photoCount} photos • {event.totalSizeBytes ? (event.totalSizeBytes / (1024*1024)).toFixed(2) + ' MB' : 'Size N/A'}</span>
-                    </button>
-                  ))}
-                  {indexedEvents.filter(ev => ev.id.toLowerCase().includes(eventId.toLowerCase())).length === 0 && (
+                      <button
+                        key={event.id}
+                        type="button"
+                        onClick={() => {
+                          setEventId(event.id);
+                          setIsDropdownOpen(false);
+                        }}
+                        className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-zinc-800/50 transition-colors flex flex-col group"
+                      >
+                        <span className="text-white text-sm font-medium group-hover:text-gold transition-colors">{event.id}</span>
+                        <span className="text-xs text-zinc-500">
+                          {event.photoCount} photos • {event.totalSizeBytes ? `${(event.totalSizeBytes / (1024 * 1024)).toFixed(2)} MB` : 'Size N/A'}
+                          {event.batchCount > 0 ? ` • ${event.batchCount} batch${event.batchCount === 1 ? '' : 'es'}` : ''}
+                        </span>
+                      </button>
+                    ))}
+                  {indexedEvents.filter((ev) => ev.id.toLowerCase().includes(eventId.toLowerCase())).length === 0 && (
                     <div className="px-3 py-4 text-center text-zinc-500 text-sm">
-                      No matching events found.<br/>
+                      No matching events found.<br />
                       <span className="text-xs">Type to create a new one.</span>
                     </div>
                   )}
@@ -591,7 +911,7 @@ export default function AIPhotoModel() {
                 <motion.div
                   className="h-full bg-gold"
                   initial={{ width: 0 }}
-                  animate={{ width: `${(progress.current / progress.total) * 100}%` }}
+                  animate={{ width: `${progress.total > 0 ? (progress.current / progress.total) * 100 : 0}%` }}
                   transition={{ ease: 'linear' }}
                 />
               </div>
@@ -601,22 +921,47 @@ export default function AIPhotoModel() {
             </div>
           )}
 
-          {status === 'complete' && (
-            <div className="p-6 bg-green-950/30 border border-green-900 rounded-lg flex items-center">
-              <CheckCircle2 className="w-6 h-6 text-green-500 mr-4" />
-              <div>
-                <h3 className="text-green-500 font-medium">Processing Complete!</h3>
-                <p className="text-green-200/70 text-sm mt-1">
-                  Successfully extracted facial vectors and uploaded {files.length} photos.
-                </p>
+          {status === 'complete' && completionSummary && (
+            <div className="p-6 bg-green-950/30 border border-green-900 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start sm:items-center">
+                <CheckCircle2 className="w-6 h-6 text-green-500 mr-4 flex-shrink-0 mt-0.5 sm:mt-0" />
+                <div>
+                  <h3 className="text-green-500 font-medium">Processing Complete!</h3>
+                  <p className="text-green-200/70 text-sm mt-1">
+                    Indexed {completionSummary.newlyIndexed} new photo{completionSummary.newlyIndexed === 1 ? '' : 's'}
+                    {completionSummary.skipped > 0 ? ` (${completionSummary.skipped} already indexed, skipped)` : ''}
+                    {completionSummary.zeroFaceCount > 0 ? ` • ${completionSummary.zeroFaceCount} had no detectable faces` : ''}.
+                  </p>
+                  {renderNotifyFeedback(completionSummary.eventId) && (
+                    <div className="mt-2">{renderNotifyFeedback(completionSummary.eventId)}</div>
+                  )}
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => handleNotifyGuests(completionSummary.eventId)}
+                disabled={notifyStates[completionSummary.eventId]?.loading}
+                className="px-4 py-2.5 rounded-lg bg-gold text-black font-semibold text-sm hover:bg-yellow-500 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 whitespace-nowrap"
+              >
+                {notifyStates[completionSummary.eventId]?.loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Notifying...
+                  </>
+                ) : (
+                  <>
+                    <Bell className="w-4 h-4" />
+                    Notify Guests
+                  </>
+                )}
+              </button>
             </div>
           )}
 
           <div className="pt-4 flex justify-end">
             <button
               onClick={handleStartProcessing}
-              disabled={status === 'processing' || status === 'complete' || files.length === 0 || !eventId}
+              disabled={status === 'processing' || files.length === 0 || !eventId.trim()}
               className="bg-gold text-black px-6 py-2 rounded-lg font-medium hover:bg-yellow-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center"
             >
               {status === 'processing' ? (
@@ -638,7 +983,7 @@ export default function AIPhotoModel() {
           <Folder className="w-5 h-5 mr-2 text-gold" />
           Indexed AI Events
         </h2>
-        
+
         {isLoadingEvents ? (
           <div className="flex items-center justify-center py-8 text-gray-500">
             <Loader2 className="w-6 h-6 animate-spin mr-2" />
@@ -650,59 +995,97 @@ export default function AIPhotoModel() {
           </div>
         ) : (
           <div className="space-y-3">
-            {indexedEvents.map((event) => (
-              <div key={event.id} className="flex items-center justify-between p-4 bg-black border border-zinc-800 rounded-lg hover:border-zinc-700 transition-colors">
-                <div className="flex flex-col">
-                  <span className="text-white font-medium">{event.id}</span>
-                  <span className="text-xs text-gray-500 mt-1">
-                    {event.photoCount} Photos • {event.totalSizeBytes ? (event.totalSizeBytes / (1024 * 1024)).toFixed(2) + ' MB' : 'Size N/A'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="flex items-center mr-2 md:mr-4 border-r border-zinc-800 pr-2 md:pr-4" title="Allow Client 'Show All' Override">
-                    <span className="text-gray-400 text-xs mr-3 hidden sm:inline font-medium">Show All:</span>
-                    <button 
-                      onClick={() => toggleShowAll(event.id, event.allowShowAll)}
-                      className={`w-9 h-5 rounded-full relative transition-colors duration-300 ${event.allowShowAll ? 'bg-gold' : 'bg-zinc-700'}`}
+            {indexedEvents.map((event) => {
+              const notifyState = notifyStates[event.id];
+              return (
+                <div
+                  key={event.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-black border border-zinc-800 rounded-lg hover:border-zinc-700 transition-colors"
+                >
+                  <div className="flex flex-col">
+                    <div className="flex items-center gap-2">
+                      <span className="text-white font-medium">{event.id}</span>
+                      {event.format === 'manifest' && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-gold/10 text-gold border border-gold/20">
+                          {event.batchCount} batch{event.batchCount === 1 ? '' : 'es'}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-xs text-gray-500 mt-1">
+                      {event.photoCount} Photos • {event.totalSizeBytes ? `${(event.totalSizeBytes / (1024 * 1024)).toFixed(2)} MB` : 'Size N/A'}
+                    </span>
+                    {renderNotifyFeedback(event.id) && (
+                      <div className="mt-1">{renderNotifyFeedback(event.id)}</div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center mr-1 md:mr-3 border-r border-zinc-800 pr-2 md:pr-3" title="Allow Client 'Show All' Override">
+                      <span className="text-gray-400 text-xs mr-2.5 hidden sm:inline font-medium">Show All:</span>
+                      <button
+                        type="button"
+                        onClick={() => toggleShowAll(event.id, event.allowShowAll)}
+                        className={`w-9 h-5 rounded-full relative transition-colors duration-300 ${event.allowShowAll ? 'bg-gold' : 'bg-zinc-700'}`}
+                      >
+                        <motion.div
+                          className="w-3.5 h-3.5 bg-white rounded-full absolute top-[3px] shadow-sm"
+                          animate={{ left: event.allowShowAll ? 'calc(100% - 14px - 3px)' : '3px' }}
+                          transition={{ type: 'spring', stiffness: 500, damping: 30 }}
+                        />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleNotifyGuests(event.id)}
+                      disabled={notifyState?.loading}
+                      className="px-3 py-1.5 rounded-lg bg-gold/15 hover:bg-gold/25 border border-gold/30 text-gold text-xs font-medium transition-all flex items-center gap-1.5 disabled:opacity-50"
+                      title="Notify Subscribed Guests"
                     >
-                      <motion.div 
-                        className="w-3.5 h-3.5 bg-white rounded-full absolute top-[3px] shadow-sm"
-                        animate={{ left: event.allowShowAll ? 'calc(100% - 14px - 3px)' : '3px' }}
-                        transition={{ type: "spring", stiffness: 500, damping: 30 }}
-                      />
+                      {notifyState?.loading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Bell className="w-3.5 h-3.5" />
+                      )}
+                      <span>Notify Guests</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleShareLink(event.id)}
+                      className="p-2 text-gray-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
+                      title="Share Event Link"
+                    >
+                      <Share2 className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEventToRename(event.id)}
+                      className="p-2 text-gray-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
+                      title="Rename Event"
+                    >
+                      <Edit2 className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQrEventId(event.id)}
+                      className="p-2 text-gray-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
+                      title="Generate QR Code"
+                    >
+                      <QrCode className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEventToDelete(event.id)}
+                      className="p-2 text-gray-500 hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-all"
+                      title="Delete AI Index and Photos"
+                    >
+                      <Trash2 className="w-5 h-5" />
                     </button>
                   </div>
-                  <button
-                    onClick={() => handleShareLink(event.id)}
-                    className="p-2 text-gray-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
-                    title="Share Event Link"
-                  >
-                    <Share2 className="w-5 h-5" />
-                  </button>
-                  <button
-                    onClick={() => setEventToRename(event.id)}
-                    className="p-2 text-gray-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
-                    title="Rename Event"
-                  >
-                    <Edit2 className="w-5 h-5" />
-                  </button>
-                  <button
-                    onClick={() => setQrEventId(event.id)}
-                    className="p-2 text-gray-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all"
-                    title="Generate QR Code"
-                  >
-                    <QrCode className="w-5 h-5" />
-                  </button>
-                  <button
-                    onClick={() => setEventToDelete(event.id)}
-                    className="p-2 text-gray-500 hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-all"
-                    title="Delete AI Index and Photos"
-                  >
-                    <Trash2 className="w-5 h-5" />
-                  </button>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -715,9 +1098,8 @@ export default function AIPhotoModel() {
             animate={{ opacity: 1, scale: 1 }}
             className="bg-[#0c0c0c] border border-red-900/30 rounded-2xl p-6 w-full max-w-md shadow-2xl relative overflow-hidden"
           >
-            {/* Warning header background */}
             <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-red-600 to-red-900" />
-            
+
             <div className="flex items-center gap-4 mb-5">
               <div className="w-12 h-12 rounded-full bg-red-950/50 flex items-center justify-center border border-red-900/50 flex-shrink-0">
                 <AlertCircle className="w-6 h-6 text-red-500" />
@@ -727,16 +1109,16 @@ export default function AIPhotoModel() {
                 <p className="text-red-400 text-sm mt-0.5 font-medium">{eventToDelete}</p>
               </div>
             </div>
-            
+
             <div className="text-gray-400 text-sm leading-relaxed mb-6">
               This action cannot be undone. This will permanently delete:
               <ul className="list-disc pl-5 mt-2 text-gray-500 space-y-1">
                 <li>All uploaded photos for this event</li>
-                <li>The facial vector index (<code className="text-xs bg-zinc-900 px-1 rounded">face_index.json</code>)</li>
+                <li>The facial vector manifest, batches, and legacy index</li>
                 <li>All associated metadata</li>
               </ul>
             </div>
-            
+
             <div className="flex items-center justify-end gap-3 pt-2 border-t border-zinc-800/50">
               <button
                 onClick={() => setEventToDelete(null)}
@@ -771,21 +1153,18 @@ export default function AIPhotoModel() {
           >
             {/* The VIP Pass Card */}
             <div ref={vipCardRef} className="w-full bg-gradient-to-b from-[#151515] to-[#0a0a0a] border border-gold/30 rounded-[32px] p-8 pb-10 shadow-[0_20px_80px_rgba(255,215,0,0.15)] relative overflow-hidden">
-              {/* Shine effect */}
               <div className="absolute inset-0 bg-gradient-to-tr from-transparent via-white/[0.05] to-transparent pointer-events-none" />
-              
+
               {/* The QR Container */}
               <div className="relative mx-auto w-fit mt-2 mb-8 z-10">
-                {/* Custom Glow Effect */}
                 <div className="absolute inset-0 bg-gold/20 blur-xl rounded-2xl transform scale-105" />
-                
+
                 <div className="relative bg-white p-4 rounded-2xl">
-                  {/* Corner accents */}
                   <div className="absolute -top-2 -left-2 w-6 h-6 border-t-2 border-l-2 border-gold rounded-tl-xl pointer-events-none" />
                   <div className="absolute -top-2 -right-2 w-6 h-6 border-t-2 border-r-2 border-gold rounded-tr-xl pointer-events-none" />
                   <div className="absolute -bottom-2 -left-2 w-6 h-6 border-b-2 border-l-2 border-gold rounded-bl-xl pointer-events-none" />
                   <div className="absolute -bottom-2 -right-2 w-6 h-6 border-b-2 border-r-2 border-gold rounded-br-xl pointer-events-none" />
-                  
+
                   <div ref={qrRef} className="w-[240px] h-[240px] flex items-center justify-center overflow-hidden [&>svg]:w-full [&>svg]:h-full" />
                 </div>
               </div>
@@ -795,7 +1174,7 @@ export default function AIPhotoModel() {
                 <p className="text-[11px] text-zinc-500 mb-4 font-medium tracking-[0.1em] uppercase">Powered by Yogi Studio AI</p>
                 <div className="text-sm text-zinc-300 font-medium bg-white/5 py-3 px-5 rounded-xl inline-block border border-white/10 max-w-full">
                   <p className="mb-1">
-                    Or visit <span className="text-white font-semibold">yogidigitalstudio.in</span> &rarr; <span className="text-white font-semibold">AI Model</span>
+                    Or visit <span className="text-white font-semibold">yogidigitalstudio.in</span> &rarr; <span className="text-white font-semibold">AI Photo Model</span>
                   </p>
                   <p className="mb-0.5">and enter code:</p>
                   <strong className="text-gold text-lg tracking-wide block whitespace-nowrap">{qrEventId}</strong>
@@ -811,7 +1190,7 @@ export default function AIPhotoModel() {
               >
                 <X className="w-5 h-5" />
               </button>
-              
+
               <div className="flex gap-3">
                 <button
                   onClick={() => handleDownloadQr(1.5)}
@@ -832,6 +1211,7 @@ export default function AIPhotoModel() {
           </motion.div>
         </div>
       )}
+
       {/* Event To Rename Modal */}
       {eventToRename && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
@@ -841,8 +1221,8 @@ export default function AIPhotoModel() {
             <p className="text-zinc-400 text-sm mb-4 leading-relaxed">
               <strong>Warning:</strong> Changing the Event Name will permanently break the existing Share Link and QR Code. You will need to generate and share new ones. Do you want to proceed?
             </p>
-            <input 
-              type="text" 
+            <input
+              type="text"
               value={newEventId}
               onChange={(e) => setNewEventId(e.target.value)}
               placeholder="Enter new event ID (e.g. reception2025)"

@@ -25,3 +25,6 @@ dist-ssr
 
 # Android Build Files
 android/app/build/
+
+# Firebase Admin SDK service accounts (must never be committed)
+*firebase-adminsdk*.json

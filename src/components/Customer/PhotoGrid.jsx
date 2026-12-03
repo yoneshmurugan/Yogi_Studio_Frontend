@@ -30,8 +30,9 @@ function PhotoCard({ photo, isSelected, isRejected, onToggleSelect, onToggleReje
       <div className="w-full h-full">
         <motion.img
           src={photo.url}
-          alt={photo.filename}
+          alt={photo.name || photo.filename || 'Photo'}
           loading="lazy"
+          decoding="async"
           className={`w-full h-full object-cover transition-all duration-300
             ${isSelected ? 'brightness-75 scale-[0.98]' : isRejected ? 'brightness-50 grayscale scale-[0.96]' : 'group-hover:scale-105'}
           `}
@@ -81,7 +82,7 @@ function PhotoCard({ photo, isSelected, isRejected, onToggleSelect, onToggleReje
             <Heart className={`w-4 h-4 ${isSelected ? 'text-black fill-current' : 'text-gold'}`} />
           </motion.button>
         </div>
-        <p className="text-[9px] text-white/50 font-mono">{photo.filename}</p>
+        <p className="text-[9px] text-white/50 font-mono truncate max-w-full px-2">{photo.name || photo.filename}</p>
       </div>
     </motion.div>
   );

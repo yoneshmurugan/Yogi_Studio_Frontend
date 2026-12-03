@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import {
   LayoutDashboard, UserPlus, Images, Users,
-  ChevronLeft, ChevronRight, LogOut, Camera, Menu, X, AlertTriangle
+  ChevronLeft, ChevronRight, LogOut, Camera, Menu, X, Bell, CheckCheck, FolderCheck, Clock
 } from 'lucide-react';
 import AdminOverview    from './AdminOverview';
 import AddUserSection   from './AddUserSection';
@@ -11,31 +11,57 @@ import PortfolioManager from './PortfolioManager';
 import UserManagement   from './UserManagement';
 import AIPhotoModel     from './AIPhotoModel';
 import { ref, deleteObject, listAll } from 'firebase/storage';
-import { storage, auth } from '../../lib/firebase';
 import { signOut } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import { storage, auth } from '../../lib/firebase';
 import yogiLogo from '../../assets/Headerlogo.png';
-import { adminFetch } from '../../lib/api';
+import {
+  adminFetch,
+  clearAdminSession,
+  getAdminNotifications,
+  markAdminNotificationRead,
+  markAllAdminNotificationsRead,
+} from '../../lib/api';
 
-// ── Seed data ─────────────────────────────────────────────────────────────────
-export const seedUsers = [
+function formatNotifTimeAgo(iso) {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+// ── Seed data (legacy reference) ───────────────────────────────────────────────
+const seedUsers = [
   { id: 1, name: 'Sarah Henderson', phone: '+91 98765 43210', createdAt: '2026-01-15', status: 'active' },
   { id: 2, name: 'Raj Mehta',       phone: '+91 87654 32109', createdAt: '2026-02-20', status: 'active' },
   { id: 3, name: 'Olivia Park',     phone: '+91 76543 21098', createdAt: '2026-03-10', status: 'active' },
 ];
 
-export const seedEvents = [
+const seedEvents = [
   { id: 1, userId: 1, eventName: 'The Henderson Wedding', category: 'Wedding',     date: '2026-10-14', notes: 'Beach ceremony at sunset.', accessToken: 'SJH-7842', status: 'awaiting_approval', downloadedAt: null },
   { id: 2, userId: 1, eventName: 'Pre-Wedding Shoot',     category: 'Engagement',  date: '2026-09-01', notes: '',                          accessToken: 'SJH-PRE1', status: 'complete',           downloadedAt: '2026-09-10' },
   { id: 3, userId: 2, eventName: 'Executive Headshots',   category: 'Portrait',    date: '2026-11-20', notes: '',                          accessToken: 'RM-4487',  status: 'active',             downloadedAt: null },
   { id: 4, userId: 3, eventName: 'Rooftop Celebration',   category: 'Corporate',   date: '2026-09-28', notes: '',                          accessToken: 'ODP-9910', status: 'pending',            downloadedAt: null },
 ];
 
-export const seedFolders = [
+const seedFolders = [
   { id: 1, eventId: 1, name: 'Ceremony',      photos: [] },
   { id: 2, eventId: 1, name: 'Reception',     photos: [] },
   { id: 3, eventId: 2, name: 'Outdoor Shoot', photos: [] },
   { id: 4, eventId: 3, name: 'Studio Shots',  photos: [] },
 ];
+
+// Keep reference lint-clean
+void [seedUsers, seedEvents, seedFolders];
 
 // ── Nav items ─────────────────────────────────────────────────────────────────
 const navItems = [
@@ -46,21 +72,132 @@ const navItems = [
   { id: 'users',     label: 'Users',     icon: Users },
 ];
 
+function SidebarContent({
+  isMobile,
+  sidebarOpen,
+  activeTab,
+  onNavigateTab,
+  onCloseMobile,
+  onToggleSidebar,
+}) {
+  return (
+    <>
+      {/* Logo */}
+      <div className="flex items-center justify-between gap-3 px-4 py-6 border-b border-white/[0.06] overflow-hidden shrink-0">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 overflow-hidden border border-white/10">
+            <img src={yogiLogo} alt="Yogi Studio" className="w-full h-full object-cover" />
+          </div>
+          <AnimatePresence>
+            {(sidebarOpen || isMobile) && (
+              <motion.div
+                initial={{ opacity: 0, x: -8 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: -8 }}
+                transition={{ duration: 0.2 }}
+              >
+                <p className="text-white font-serif text-sm font-light whitespace-nowrap">Yogi Studio</p>
+                <p className="text-gold/60 text-[10px] tracking-[0.25em] uppercase whitespace-nowrap">Admin Portal</p>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+        {isMobile && (
+          <button onClick={onCloseMobile} className="p-2 text-silver/50 hover:text-white">
+            <X className="w-5 h-5" />
+          </button>
+        )}
+      </div>
+
+      {/* Nav links */}
+      <nav className="flex-1 py-4 space-y-1 px-2 overflow-y-auto">
+        {navItems.map(({ id, label, icon: Icon }) => {
+          const active = activeTab === id;
+          return (
+            <motion.button
+              key={id}
+              onClick={() => {
+                onNavigateTab(id);
+                if (isMobile) onCloseMobile();
+              }}
+              whileHover={{ x: 2 }}
+              whileTap={{ scale: 0.97 }}
+              className={`
+                w-full flex items-center gap-3 px-3 py-3 rounded-xl text-left transition-all duration-200
+                ${active
+                  ? 'bg-gold/10 border border-gold/20 text-gold'
+                  : 'text-silver/50 hover:text-white hover:bg-white/[0.04] border border-transparent'}
+              `}
+            >
+              <Icon className={`w-5 h-5 flex-shrink-0 ${active ? 'text-gold' : ''}`} />
+              <AnimatePresence>
+                {(sidebarOpen || isMobile) && (
+                  <motion.span
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.15 }}
+                    className="text-sm font-medium whitespace-nowrap overflow-hidden"
+                  >
+                    {label}
+                  </motion.span>
+                )}
+              </AnimatePresence>
+            </motion.button>
+          );
+        })}
+      </nav>
+
+      {/* Collapse toggle (Desktop only) */}
+      {!isMobile && (
+        <div className="px-2 pb-4 shrink-0">
+          <button
+            onClick={onToggleSidebar}
+            className="w-full flex items-center gap-3 px-3 py-3 rounded-xl text-silver/30 hover:text-white hover:bg-white/[0.04] transition-colors"
+          >
+            {sidebarOpen
+              ? <ChevronLeft className="w-5 h-5 flex-shrink-0" />
+              : <ChevronRight className="w-5 h-5 flex-shrink-0" />}
+            <AnimatePresence>
+              {sidebarOpen && (
+                <motion.span
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="text-xs whitespace-nowrap"
+                >
+                  Collapse
+                </motion.span>
+              )}
+            </AnimatePresence>
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 export default function AdminDashboard() {
   const navigate = useNavigate();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [showLogoutModal, setShowLogoutModal] = useState(false);
   
   // Extract 'overview', 'users', etc. from the URL
   const pathParts = location.pathname.split('/');
   const activeTab = pathParts[2] || 'overview';
 
   const handleLogout = async () => {
-    try { await signOut(auth); } catch (e) {}
-    localStorage.removeItem('adminToken');
-    localStorage.removeItem('adminAuth');
+    clearAdminSession();
+    try {
+      if (Capacitor.isNativePlatform()) {
+        await FirebaseAuthentication.signOut();
+      } else if (auth.currentUser) {
+        await signOut(auth);
+      }
+    } catch (err) {
+      console.error('Admin sign out error:', err);
+    }
     navigate('/');
   };
 
@@ -68,45 +205,182 @@ export default function AdminDashboard() {
   const [users,   setUsers]   = useState([]);
   const [events,  setEvents]  = useState([]);
   const [folders, setFolders] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const eventsRef = useRef([]);
+  const foldersRef = useRef([]);
+
+  // ── In-App Notifications State ───────────────────────────────────────────
+  const [notifications, setNotifications] = useState([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifMarkingAll, setNotifMarkingAll] = useState(false);
+  const notifDropdownRef = useRef(null);
+  const prevUnreadCountRef = useRef(null);
+  const prevLatestNotifKeyRef = useRef(null);
+
+  const fetchDashboardData = useCallback(async () => {
+    try {
+      const [usersRes, eventsRes] = await Promise.all([
+        adminFetch(`/admin/users`),
+        adminFetch(`/admin/events`)
+      ]);
+
+      if (usersRes.ok) {
+        const usersData = await usersRes.json();
+        setUsers(usersData.users || []);
+      }
+      if (eventsRes.ok) {
+        const eventsData = await eventsRes.json();
+        const fetchedEvents = eventsData.events || [];
+
+        eventsRef.current = fetchedEvents;
+        setEvents(fetchedEvents);
+
+        // Flatten nested folders from events to match frontend flat-state
+        const allFolders = [];
+        fetchedEvents.forEach(ev => {
+          if (ev.folders) {
+            ev.folders.forEach(f => {
+              allFolders.push({ ...f, eventId: ev.id });
+            });
+          }
+        });
+        foldersRef.current = allFolders;
+        setFolders(allFolders);
+      }
+    } catch (err) {
+      console.error("Failed to fetch dashboard data:", err);
+    }
+  }, []);
+
+  const fetchNotifications = useCallback(async ({ isPoll = false } = {}) => {
+    try {
+      const data = await getAdminNotifications();
+      const list = Array.isArray(data?.notifications) ? data.notifications : [];
+      const nextUnread =
+        typeof data?.unreadCount === 'number'
+          ? data.unreadCount
+          : list.filter((n) => !n.readAt).length;
+      const latestKey = list[0] ? (list[0].id || list[0].SK || list[0].createdAt) : null;
+
+      const hadBaseline = prevUnreadCountRef.current !== null;
+      const unreadIncreased = hadBaseline && nextUnread > prevUnreadCountRef.current;
+      const newerArrival =
+        hadBaseline &&
+        latestKey &&
+        latestKey !== prevLatestNotifKeyRef.current &&
+        nextUnread > 0;
+
+      prevUnreadCountRef.current = nextUnread;
+      prevLatestNotifKeyRef.current = latestKey;
+      setNotifications(list);
+      setUnreadCount(nextUnread);
+
+      if (isPoll && (unreadIncreased || newerArrival)) {
+        fetchDashboardData();
+      }
+    } catch (err) {
+      console.error("Failed to fetch notifications:", err);
+    }
+  }, [fetchDashboardData]);
 
   useEffect(() => {
-    async function fetchData() {
-      try {
-        const [usersRes, eventsRes] = await Promise.all([
-          adminFetch(`/admin/users`),
-          adminFetch(`/admin/events`)
-        ]);
-        
-        if (usersRes.ok) {
-          const usersData = await usersRes.json();
-          setUsers(usersData.users || []);
-        }
-        if (eventsRes.ok) {
-          const eventsData = await eventsRes.json();
-          const fetchedEvents = eventsData.events || [];
-          
-          setEvents(fetchedEvents);
-          
-          // Flatten nested folders from events to match frontend flat-state
-          const allFolders = [];
-          fetchedEvents.forEach(ev => {
-            if (ev.folders) {
-              ev.folders.forEach(f => {
-                allFolders.push({ ...f, eventId: ev.id });
-              });
-            }
-          });
-          setFolders(allFolders);
-        }
-      } catch (err) {
-        console.error("Failed to fetch dashboard data:", err);
-      } finally {
-        setLoading(false);
+    let active = true;
+    const init = async () => {
+      await Promise.resolve();
+      if (!active) return;
+      await Promise.all([fetchDashboardData(), fetchNotifications({ isPoll: false })]);
+    };
+    init();
+    return () => {
+      active = false;
+    };
+  }, [fetchDashboardData, fetchNotifications]);
+
+  // Poll notifications every 30s + on window focus / tab return
+  useEffect(() => {
+    const poll = () => fetchNotifications({ isPoll: true });
+    const interval = setInterval(poll, 30000);
+    const onFocus = () => poll();
+    const onVisibilityChange = () => {
+      if (!document.hidden) poll();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [fetchNotifications]);
+
+  // Close notifications dropdown on outside click or Escape
+  useEffect(() => {
+    if (!notifOpen) return;
+    const onPointerDown = (e) => {
+      if (notifDropdownRef.current && !notifDropdownRef.current.contains(e.target)) {
+        setNotifOpen(false);
       }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setNotifOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('touchstart', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('touchstart', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [notifOpen]);
+
+  const handleNotificationClick = async (notif) => {
+    setNotifOpen(false);
+    const notifKey = notif.id || notif.SK;
+
+    if (!notif.readAt && notifKey) {
+      const nowIso = new Date().toISOString();
+      setNotifications((prev) =>
+        prev.map((item) => ((item.id || item.SK) === notifKey ? { ...item, readAt: nowIso } : item))
+      );
+      setUnreadCount((prev) => {
+        const next = Math.max(0, prev - 1);
+        prevUnreadCountRef.current = next;
+        return next;
+      });
+      markAdminNotificationRead(notifKey).catch((err) => {
+        console.error('Failed to mark notification read:', err);
+      });
     }
-    fetchData();
-  }, []);
+
+    // Quietly refresh events so folderProgress is fresh when landing on the event detail
+    fetchDashboardData({ silent: true });
+
+    if (notif.eventId) {
+      const targetUrl = notif.folderId
+        ? `/admin/users/event/${notif.eventId}?folderId=${encodeURIComponent(notif.folderId)}`
+        : `/admin/users/event/${notif.eventId}`;
+      navigate(targetUrl);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (notifMarkingAll || unreadCount === 0) return;
+    setNotifMarkingAll(true);
+    const nowIso = new Date().toISOString();
+    setNotifications((prev) => prev.map((n) => (n.readAt ? n : { ...n, readAt: nowIso })));
+    setUnreadCount(0);
+    prevUnreadCountRef.current = 0;
+
+    try {
+      await markAllAdminNotificationsRead();
+    } catch (err) {
+      console.error('Failed to mark all notifications read:', err);
+      fetchNotifications({ isPoll: false });
+    } finally {
+      setNotifMarkingAll(false);
+    }
+  };
 
   // Users
   const addUser    = (u)  => setUsers((p) => [u, ...p]);
@@ -164,18 +438,19 @@ export default function AdminDashboard() {
       if (!res.ok) throw new Error(data.error);
       
       const newEvent = { ...data.event };
-      setEvents((p) => [newEvent, ...p]);
+      eventsRef.current = [newEvent, ...eventsRef.current];
+      setEvents(eventsRef.current);
     } catch (err) {
       console.error("Failed to add event:", err);
       alert("Error adding event: " + err.message);
     }
   };
   const deleteEvent = async (id) => {
-    const eventToDel = events.find(e => String(e.id) === String(id));
+    const eventToDel = eventsRef.current.find(e => String(e.id) === String(id));
     if (!eventToDel) return;
 
     // Cascade delete all photos in Firebase Storage for this event
-    const eventFolders = folders.filter(f => f.eventId === id);
+    const eventFolders = foldersRef.current.filter(f => String(f.eventId) === String(id));
     for (const folder of eventFolders) {
       if (folder.photos && folder.photos.length > 0) {
         for (const ph of folder.photos) {
@@ -204,17 +479,20 @@ export default function AdminDashboard() {
       });
       if (!res.ok) throw new Error("Failed to delete event");
 
-      setEvents((p) => p.filter((e) => String(e.id) !== String(id)));
-      setFolders((p) => p.filter((f) => String(f.eventId) !== String(id)));
+      eventsRef.current = eventsRef.current.filter((e) => String(e.id) !== String(id));
+      foldersRef.current = foldersRef.current.filter((f) => String(f.eventId) !== String(id));
+      setEvents(eventsRef.current);
+      setFolders(foldersRef.current);
     } catch (err) {
       console.error(err);
       alert("Error deleting event: " + err.message);
     }
   };
   const updateEvent = async (id, patch) => {
-    const ev = events.find(e => e.id === id);
+    const ev = eventsRef.current.find(e => String(e.id) === String(id));
     if (!ev) return;
-    setEvents((p) => p.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+    eventsRef.current = eventsRef.current.map((e) => (String(e.id) === String(id) ? { ...e, ...patch } : e));
+    setEvents(eventsRef.current);
     try {
       await adminFetch(`/admin/events/${id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
         method: 'PATCH',
@@ -224,14 +502,43 @@ export default function AdminDashboard() {
     } catch(err) { console.error("Event patch error", err); }
   };
 
-  // Folders & Photos - Sync to Backend
+  const handleAcknowledgeFolderLocal = useCallback((eventId, folderId, serverFolderEntry = null) => {
+    const fid = String(folderId);
+    const nowIso = new Date().toISOString();
+    eventsRef.current = eventsRef.current.map((ev) => {
+      if (String(ev.id) !== String(eventId)) return ev;
+      const existingFp = ev.folderProgress?.[fid] || {};
+      const entryPatch =
+        serverFolderEntry && serverFolderEntry[fid]
+          ? serverFolderEntry[fid]
+          : serverFolderEntry && typeof serverFolderEntry === 'object'
+          ? serverFolderEntry
+          : {};
+      const mergedEntry = {
+        ...existingFp,
+        ...entryPatch,
+        adminDownloadedAt: entryPatch.adminDownloadedAt || nowIso,
+        adminSeenAt: entryPatch.adminSeenAt || existingFp.adminSeenAt || nowIso,
+      };
+      return {
+        ...ev,
+        folderProgress: {
+          ...(ev.folderProgress || {}),
+          [fid]: mergedEntry,
+        },
+      };
+    });
+    setEvents(eventsRef.current);
+  }, []);
+
+  // Folders & Photos - Sync to Backend using refs so incremental batch uploads never drop prior batches
   const syncEventFolders = async (eventId, newFlatFolders) => {
-    const ev = events.find(e => e.id === eventId);
+    const ev = eventsRef.current.find(e => String(e.id) === String(eventId));
     if (!ev) return;
-    const eventFolders = newFlatFolders.filter(f => f.eventId === eventId);
-    
-    // Update local events state to keep it in sync
-    setEvents(prev => prev.map(e => e.id === eventId ? { ...e, folders: eventFolders } : e));
+    const eventFolders = newFlatFolders.filter(f => String(f.eventId) === String(eventId));
+
+    eventsRef.current = eventsRef.current.map(e => String(e.id) === String(eventId) ? { ...e, folders: eventFolders } : e);
+    setEvents(eventsRef.current);
 
     try {
       await adminFetch(`/admin/events/${eventId}?phone=${encodeURIComponent(ev.customerPhone)}`, {
@@ -243,35 +550,17 @@ export default function AdminDashboard() {
   };
 
   const addFolder = (f) => {
-    setFolders(prevFolders => {
-      const newFolders = [...prevFolders, f];
-      
-      setEvents(prevEvents => {
-         const ev = prevEvents.find(e => String(e.id) === String(f.eventId));
-         if (ev) {
-            const eventFolders = newFolders.filter(fol => String(fol.eventId) === String(f.eventId));
-            (async () => {
-              try {
-                await adminFetch(`/admin/events/${ev.id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ folders: eventFolders })
-                });
-              } catch(err) { console.error("Folder sync error:", err); }
-            })();
-            return prevEvents.map(e => String(e.id) === String(ev.id) ? { ...e, folders: eventFolders } : e);
-         }
-         return prevEvents;
-      });
-      return newFolders;
-    });
+    const newFolders = [...foldersRef.current, f];
+    foldersRef.current = newFolders;
+    setFolders(newFolders);
+    syncEventFolders(f.eventId, newFolders);
   };
 
   const deleteFolder = async (id) => {
-    // Keep reference for storage deletion
-    const folderToDel = folders.find(f => String(f.id) === String(id));
+    const folderToDel = foldersRef.current.find(f => String(f.id) === String(id));
     if (!folderToDel) return;
 
+    // Delete all photos in the folder from Firebase Storage
     if (folderToDel.photos && folderToDel.photos.length > 0) {
       for (const ph of folderToDel.photos) {
         try {
@@ -283,118 +572,47 @@ export default function AdminDashboard() {
       }
     }
 
-    setFolders(prevFolders => {
-      const newFolders = prevFolders.filter((f) => String(f.id) !== String(id));
-      
-      setEvents(prevEvents => {
-         const ev = prevEvents.find(e => String(e.id) === String(folderToDel.eventId));
-         if (ev) {
-            const eventFolders = newFolders.filter(f => String(f.eventId) === String(folderToDel.eventId));
-            (async () => {
-              try {
-                await adminFetch(`/admin/events/${ev.id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ folders: eventFolders })
-                });
-              } catch(err) { console.error("Folder sync error:", err); }
-            })();
-            return prevEvents.map(e => String(e.id) === String(ev.id) ? { ...e, folders: eventFolders } : e);
-         }
-         return prevEvents;
-      });
-      return newFolders;
-    });
+    const newFolders = foldersRef.current.filter((f) => String(f.id) !== String(id));
+    foldersRef.current = newFolders;
+    setFolders(newFolders);
+    syncEventFolders(folderToDel.eventId, newFolders);
   };
 
   const renameFolder = (id, name) => {
-    setFolders(prevFolders => {
-      const folderToEdit = prevFolders.find(f => String(f.id) === String(id));
-      if (!folderToEdit) return prevFolders;
-
-      const newFolders = prevFolders.map((f) => (String(f.id) === String(id) ? { ...f, name } : f));
-      
-      setEvents(prevEvents => {
-         const ev = prevEvents.find(e => String(e.id) === String(folderToEdit.eventId));
-         if (ev) {
-            const eventFolders = newFolders.filter(f => String(f.eventId) === String(folderToEdit.eventId));
-            (async () => {
-              try {
-                await adminFetch(`/admin/events/${ev.id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ folders: eventFolders })
-                });
-              } catch(err) { console.error("Folder sync error:", err); }
-            })();
-            return prevEvents.map(e => String(e.id) === String(ev.id) ? { ...e, folders: eventFolders } : e);
-         }
-         return prevEvents;
-      });
-      return newFolders;
-    });
+    const folderToEdit = foldersRef.current.find(f => String(f.id) === String(id));
+    if (!folderToEdit) return;
+    const newFolders = foldersRef.current.map((f) => (String(f.id) === String(id) ? { ...f, name } : f));
+    foldersRef.current = newFolders;
+    setFolders(newFolders);
+    syncEventFolders(folderToEdit.eventId, newFolders);
   };
 
   const addPhotosToFolder = (folderId, photos) => {
-    setFolders(prevFolders => {
-      const folderToEdit = prevFolders.find(f => String(f.id) === String(folderId));
-      if (!folderToEdit) return prevFolders;
-
-      const newFolders = prevFolders.map((f) => (String(f.id) === String(folderId) ? { ...f, photos: [...(f.photos || []), ...photos] } : f));
-      
-      setEvents(prevEvents => {
-         const ev = prevEvents.find(e => String(e.id) === String(folderToEdit.eventId));
-         if (ev) {
-            const eventFolders = newFolders.filter(f => String(f.eventId) === String(folderToEdit.eventId));
-            // Sync to backend asynchronously using the latest closure values
-            (async () => {
-              try {
-                await adminFetch(`/admin/events/${ev.id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ folders: eventFolders })
-                });
-              } catch(err) { console.error("Folder sync error:", err); }
-            })();
-            return prevEvents.map(e => String(e.id) === String(ev.id) ? { ...e, folders: eventFolders } : e);
-         }
-         return prevEvents;
-      });
-
-      return newFolders;
+    const folderToEdit = foldersRef.current.find(f => String(f.id) === String(folderId));
+    if (!folderToEdit) return;
+    const newFolders = foldersRef.current.map((f) => {
+      if (String(f.id) !== String(folderId)) return f;
+      const existingPhotos = f.photos || [];
+      const existingIds = new Set(existingPhotos.map((p) => p.id));
+      const uniqueNew = photos.filter((p) => !existingIds.has(p.id));
+      return { ...f, photos: [...existingPhotos, ...uniqueNew] };
     });
+    foldersRef.current = newFolders;
+    setFolders(newFolders);
+    syncEventFolders(folderToEdit.eventId, newFolders);
   };
 
   const setFolderCoverImage = (folderId, photoUrl) => {
-    setFolders(prevFolders => {
-      const folderToEdit = prevFolders.find(f => String(f.id) === String(folderId));
-      if (!folderToEdit) return prevFolders;
-
-      const newFolders = prevFolders.map((f) => (String(f.id) === String(folderId) ? { ...f, coverImage: photoUrl } : f));
-      
-      setEvents(prevEvents => {
-         const ev = prevEvents.find(e => String(e.id) === String(folderToEdit.eventId));
-         if (ev) {
-            const eventFolders = newFolders.filter(f => String(f.eventId) === String(folderToEdit.eventId));
-            (async () => {
-              try {
-                await adminFetch(`/admin/events/${ev.id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ folders: eventFolders })
-                });
-              } catch(err) { console.error("Folder sync error:", err); }
-            })();
-            return prevEvents.map(e => String(e.id) === String(ev.id) ? { ...e, folders: eventFolders } : e);
-         }
-         return prevEvents;
-      });
-      return newFolders;
-    });
+    const folderToEdit = foldersRef.current.find(f => String(f.id) === String(folderId));
+    if (!folderToEdit) return;
+    const newFolders = foldersRef.current.map((f) => (String(f.id) === String(folderId) ? { ...f, coverImage: photoUrl } : f));
+    foldersRef.current = newFolders;
+    setFolders(newFolders);
+    syncEventFolders(folderToEdit.eventId, newFolders);
   };
 
   const deletePhotoFromFolder = async (folderId, photoId) => {
-    const folderToEdit = folders.find(f => String(f.id) === String(folderId));
+    const folderToEdit = foldersRef.current.find(f => String(f.id) === String(folderId));
     if (!folderToEdit) return;
 
     // Delete single photo from Firebase Storage
@@ -405,135 +623,17 @@ export default function AdminDashboard() {
       console.error("Error deleting photo from storage:", err);
     }
 
-    setFolders(prevFolders => {
-      const folderToEditInner = prevFolders.find(f => String(f.id) === String(folderId));
-      if (!folderToEditInner) return prevFolders;
-
-      const newFolders = prevFolders.map((f) => {
-        if (String(f.id) === String(folderId)) {
-          return { ...f, photos: (f.photos || []).filter(p => String(p.id) !== String(photoId)) };
-        }
-        return f;
-      });
-      
-      setEvents(prevEvents => {
-         const ev = prevEvents.find(e => String(e.id) === String(folderToEditInner.eventId));
-         if (ev) {
-            const eventFolders = newFolders.filter(f => String(f.eventId) === String(folderToEditInner.eventId));
-            (async () => {
-              try {
-                await adminFetch(`/admin/events/${ev.id}?phone=${encodeURIComponent(ev.customerPhone)}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ folders: eventFolders })
-                });
-              } catch(err) { console.error("Folder sync error:", err); }
-            })();
-            return prevEvents.map(e => String(e.id) === String(ev.id) ? { ...e, folders: eventFolders } : e);
-         }
-         return prevEvents;
-      });
-      return newFolders;
-    });
+    const newFolders = foldersRef.current.map((f) =>
+      String(f.id) === String(folderId)
+        ? { ...f, photos: (f.photos || []).filter((ph) => String(ph.id) !== String(photoId)) }
+        : f
+    );
+    foldersRef.current = newFolders;
+    setFolders(newFolders);
+    syncEventFolders(folderToEdit.eventId, newFolders);
   };
 
   const currentLabel = navItems.find((n) => n.id === activeTab)?.label ?? '';
-
-  const SidebarContent = ({ isMobile }) => (
-    <>
-      {/* Logo */}
-      <div className="flex items-center justify-between gap-3 px-4 py-6 border-b border-white/[0.06] overflow-hidden shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 overflow-hidden border border-white/10">
-            <img src={yogiLogo} alt="Yogi Studio" className="w-full h-full object-cover" />
-          </div>
-          <AnimatePresence>
-            {(sidebarOpen || isMobile) && (
-              <motion.div
-                initial={{ opacity: 0, x: -8 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -8 }}
-                transition={{ duration: 0.2 }}
-              >
-                <p className="text-white font-serif text-sm font-light whitespace-nowrap">Yogi Studio</p>
-                <p className="text-gold/60 text-[10px] tracking-[0.25em] uppercase whitespace-nowrap">Admin Portal</p>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
-        {isMobile && (
-          <button onClick={() => setMobileMenuOpen(false)} className="p-2 text-silver/50 hover:text-white">
-            <X className="w-5 h-5" />
-          </button>
-        )}
-      </div>
-
-      {/* Nav links */}
-      <nav className="flex-1 py-4 space-y-1 px-2 overflow-y-auto">
-        {navItems.map(({ id, label, icon: Icon }) => {
-          const active = activeTab === id;
-          return (
-            <motion.button
-              key={id}
-              onClick={() => {
-                navigate(`/admin/${id}`);
-                if (isMobile) setMobileMenuOpen(false);
-              }}
-              whileHover={{ x: 2 }}
-              whileTap={{ scale: 0.97 }}
-              className={`
-                w-full flex items-center gap-3 px-3 py-3 rounded-xl text-left transition-all duration-200
-                ${active
-                  ? 'bg-gold/10 border border-gold/20 text-gold'
-                  : 'text-silver/50 hover:text-white hover:bg-white/[0.04] border border-transparent'}
-              `}
-            >
-              <Icon className={`w-5 h-5 flex-shrink-0 ${active ? 'text-gold' : ''}`} />
-              <AnimatePresence>
-                {(sidebarOpen || isMobile) && (
-                  <motion.span
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.15 }}
-                    className="text-sm font-medium whitespace-nowrap overflow-hidden"
-                  >
-                    {label}
-                  </motion.span>
-                )}
-              </AnimatePresence>
-            </motion.button>
-          );
-        })}
-      </nav>
-
-      {/* Collapse toggle (Desktop only) */}
-      {!isMobile && (
-        <div className="px-2 pb-4 shrink-0">
-          <button
-            onClick={() => setSidebarOpen((s) => !s)}
-            className="w-full flex items-center gap-3 px-3 py-3 rounded-xl text-silver/30 hover:text-white hover:bg-white/[0.04] transition-colors"
-          >
-            {sidebarOpen
-              ? <ChevronLeft className="w-5 h-5 flex-shrink-0" />
-              : <ChevronRight className="w-5 h-5 flex-shrink-0" />}
-            <AnimatePresence>
-              {sidebarOpen && (
-                <motion.span
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="text-xs whitespace-nowrap"
-                >
-                  Collapse
-                </motion.span>
-              )}
-            </AnimatePresence>
-          </button>
-        </div>
-      )}
-    </>
-  );
 
   return (
     <div className="flex min-h-screen bg-[#050505]">
@@ -544,7 +644,14 @@ export default function AdminDashboard() {
         transition={{ duration: 0.3, ease: 'easeInOut' }}
         className="hidden md:flex flex-shrink-0 flex-col border-r border-white/[0.06] bg-[#0B0B0B] relative z-20 overflow-hidden"
       >
-        <SidebarContent isMobile={false} />
+        <SidebarContent
+          isMobile={false}
+          sidebarOpen={sidebarOpen}
+          activeTab={activeTab}
+          onNavigateTab={(id) => navigate(`/admin/${id}`)}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+          onToggleSidebar={() => setSidebarOpen((s) => !s)}
+        />
       </motion.aside>
 
       {/* ── Mobile Sidebar Drawer ── */}
@@ -565,7 +672,14 @@ export default function AdminDashboard() {
               transition={{ type: 'spring', damping: 25, stiffness: 200 }}
               className="fixed top-0 left-0 bottom-0 w-64 bg-[#0B0B0B] border-r border-white/[0.06] z-50 flex flex-col shadow-2xl md:hidden"
             >
-              <SidebarContent isMobile={true} />
+              <SidebarContent
+                isMobile={true}
+                sidebarOpen={sidebarOpen}
+                activeTab={activeTab}
+                onNavigateTab={(id) => navigate(`/admin/${id}`)}
+                onCloseMobile={() => setMobileMenuOpen(false)}
+                onToggleSidebar={() => setSidebarOpen((s) => !s)}
+              />
             </motion.aside>
           </>
         )}
@@ -589,6 +703,122 @@ export default function AdminDashboard() {
             </div>
           </div>
           <div className="flex items-center gap-2 md:gap-4">
+            {/* In-App Notification Bell */}
+            <div ref={notifDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  const nextOpen = !notifOpen;
+                  setNotifOpen(nextOpen);
+                  if (nextOpen) fetchNotifications({ isPoll: true });
+                }}
+                aria-label="Admin Notifications"
+                title="Notifications"
+                className="relative p-2 rounded-xl text-silver/60 hover:text-white hover:bg-white/[0.06] border border-transparent hover:border-white/10 transition-colors"
+              >
+                <Bell className="w-4 h-4 md:w-5 md:h-5" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-gold text-black text-[10px] font-bold flex items-center justify-center shadow-lg shadow-gold/30">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              <AnimatePresence>
+                {notifOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8, scale: 0.97 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.97 }}
+                    transition={{ duration: 0.16 }}
+                    className="fixed sm:absolute right-4 sm:right-0 top-16 sm:top-full sm:mt-2 w-[calc(100vw-2rem)] sm:w-96 bg-[#111111] border border-white/10 rounded-2xl shadow-2xl shadow-black/70 overflow-hidden z-50"
+                  >
+                    <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <p className="text-white text-sm font-medium">Notifications</p>
+                        {unreadCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-gold/15 text-gold text-[10px] font-semibold">
+                            {unreadCount} new
+                          </span>
+                        )}
+                      </div>
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleMarkAllNotificationsRead}
+                          disabled={notifMarkingAll}
+                          className="inline-flex items-center gap-1 text-[11px] text-gold hover:text-gold-light transition-colors disabled:opacity-50"
+                        >
+                          <CheckCheck className="w-3.5 h-3.5" />
+                          Mark all read
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-[65vh] sm:max-h-[420px] overflow-y-auto divide-y divide-white/[0.05]">
+                      {notifications.length === 0 ? (
+                        <div className="py-10 px-4 text-center">
+                          <Bell className="w-7 h-7 text-silver/20 mx-auto mb-2" />
+                          <p className="text-silver/50 text-xs">No folder notifications yet</p>
+                        </div>
+                      ) : (
+                        notifications.map((notif, idx) => {
+                          const isUnread = !notif.readAt;
+                          const isUpdate = notif.type === 'folder_updated';
+                          const isFinalised = notif.type === 'event_finalised';
+
+                          return (
+                            <button
+                              key={notif.id || notif.SK || idx}
+                              type="button"
+                              onClick={() => handleNotificationClick(notif)}
+                              className={`w-full text-left px-4 py-3.5 hover:bg-white/[0.04] transition-colors flex items-start gap-3 ${
+                                isUnread ? 'bg-gold/[0.04]' : ''
+                              }`}
+                            >
+                              <div className="mt-1.5 flex-shrink-0">
+                                {isUnread ? (
+                                  <span className="block w-2 h-2 rounded-full bg-gold shadow-[0_0_8px_rgba(212,175,55,0.8)]" />
+                                ) : (
+                                  <FolderCheck className="w-3.5 h-3.5 text-silver/30" />
+                                )}
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-center justify-between gap-2 mb-0.5">
+                                  <span className={`text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                                    isFinalised
+                                      ? 'bg-blue-400/15 text-blue-300'
+                                      : isUpdate
+                                      ? 'bg-amber-400/15 text-amber-300'
+                                      : 'bg-emerald-500/15 text-emerald-300'
+                                  }`}>
+                                    {isFinalised ? 'Finalised' : isUpdate ? 'Updated' : 'Folder Saved'}
+                                  </span>
+                                  <span className="text-[10px] text-silver/40 flex items-center gap-1 flex-shrink-0">
+                                    <Clock className="w-2.5 h-2.5" />
+                                    {formatNotifTimeAgo(notif.createdAt)}
+                                  </span>
+                                </div>
+                                <p className="text-white text-xs font-medium truncate">
+                                  {notif.eventName || 'Event'}
+                                  {notif.folderName ? ` — ${notif.folderName}` : ''}
+                                </p>
+                                <p className="text-silver/50 text-[11px] truncate mt-0.5">
+                                  {notif.customerName || notif.customerPhone || 'Client'}
+                                  {typeof notif.selectedCount === 'number'
+                                    ? ` · ${notif.selectedCount} selected`
+                                    : ''}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
 
             <div className="text-right hidden sm:block">
               <p className="text-white text-sm">Admin</p>
@@ -597,7 +827,7 @@ export default function AdminDashboard() {
             <div className="w-8 h-8 md:w-9 md:h-9 rounded-full flex items-center justify-center shrink-0 overflow-hidden border border-white/10">
               <img src={yogiLogo} alt="Admin Profile" className="w-full h-full object-cover" />
             </div>
-            <button onClick={() => setShowLogoutModal(true)} className="p-2 ml-1 md:ml-0 rounded-lg text-silver/40 hover:text-red-400 hover:bg-red-500/[0.08] transition-colors" title="Sign Out">
+            <button onClick={handleLogout} title="Logout" className="p-2 ml-1 md:ml-0 rounded-lg text-silver/40 hover:text-red-400 hover:bg-red-500/[0.08] transition-colors">
               <LogOut className="w-4 h-4 md:w-5 md:h-5" />
             </button>
           </div>
@@ -612,9 +842,9 @@ export default function AdminDashboard() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -8 }}
               transition={{ duration: 0.3, ease: 'easeOut' }}
-              className="p-4 md:p-8 w-full min-h-full"
+              className="p-4 md:p-8"
             >
-              <Routes location={location}>
+              <Routes location={location} key={location.pathname}>
                 <Route path="overview" element={
                   <AdminOverview
                     users={users}
@@ -646,6 +876,8 @@ export default function AdminDashboard() {
                     onSetFolderCoverImage={setFolderCoverImage}
                     onAddPhotosToFolder={addPhotosToFolder}
                     onDeletePhotoFromFolder={deletePhotoFromFolder}
+                    onAcknowledgeFolder={handleAcknowledgeFolderLocal}
+                    onRefreshData={() => fetchDashboardData({ silent: true })}
                   />
                 } />
                 <Route path="users/event/:eventId" element={
@@ -663,6 +895,8 @@ export default function AdminDashboard() {
                     onSetFolderCoverImage={setFolderCoverImage}
                     onAddPhotosToFolder={addPhotosToFolder}
                     onDeletePhotoFromFolder={deletePhotoFromFolder}
+                    onAcknowledgeFolder={handleAcknowledgeFolderLocal}
+                    onRefreshData={() => fetchDashboardData({ silent: true })}
                   />
                 } />
                 <Route path="users/:userId" element={
@@ -680,6 +914,8 @@ export default function AdminDashboard() {
                     onSetFolderCoverImage={setFolderCoverImage}
                     onAddPhotosToFolder={addPhotosToFolder}
                     onDeletePhotoFromFolder={deletePhotoFromFolder}
+                    onAcknowledgeFolder={handleAcknowledgeFolderLocal}
+                    onRefreshData={() => fetchDashboardData({ silent: true })}
                   />
                 } />
                 <Route path="*" element={<Navigate to="overview" replace />} />
@@ -688,47 +924,6 @@ export default function AdminDashboard() {
           </AnimatePresence>
         </main>
       </div>
-      {/* ── Logout Confirmation Modal ── */}
-      <AnimatePresence>
-        {showLogoutModal && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          >
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0, y: 20 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.9, opacity: 0, y: 20 }}
-              transition={{ type: 'spring', stiffness: 300, damping: 25 }}
-              className="relative w-full max-w-sm bg-[#0f0f0f] border border-zinc-800 rounded-2xl p-8 text-center shadow-2xl"
-            >
-              <div className="w-14 h-14 mx-auto mb-5 bg-red-500/10 rounded-full flex items-center justify-center border border-red-500/20">
-                <AlertTriangle className="w-7 h-7 text-red-400" />
-              </div>
-              <h3 className="text-xl font-semibold text-white mb-2">Sign Out?</h3>
-              <p className="text-zinc-500 text-sm mb-7 leading-relaxed">
-                You will be signed out of the admin panel.<br />Your session will be fully cleared.
-              </p>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setShowLogoutModal(false)}
-                  className="flex-1 py-2.5 rounded-xl border border-zinc-700 text-zinc-400 hover:text-white hover:border-zinc-500 transition-colors text-sm font-medium"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={handleLogout}
-                  className="flex-1 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white transition-colors text-sm font-semibold"
-                >
-                  Yes, Sign Out
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
     </div>
   );
 }
