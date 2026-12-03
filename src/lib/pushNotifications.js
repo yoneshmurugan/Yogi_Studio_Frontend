@@ -1,6 +1,47 @@
 import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
 import { FirebaseMessaging } from '@capacitor-firebase/messaging';
-import { subscribeAiEvent, unsubscribeAiEvent } from './apiAi';
+import { registerPushDevice, subscribeAiEvent, unsubscribeAiEvent } from './apiAi';
+
+const PUSH_PROMPTED_KEY = 'yogi_push_prompted_v1';
+
+/**
+ * Requests permission on native (prompting automatically once, or when interactive is true),
+ * retrieves the FCM token, and registers the device globally with the backend.
+ */
+export async function registerDevicePushToken({ interactive = false } = {}) {
+  if (!Capacitor.isNativePlatform()) {
+    return null;
+  }
+
+  try {
+    let permissionStatus = await FirebaseMessaging.checkPermissions();
+    if (permissionStatus?.receive !== 'granted') {
+      const { value: promptedBefore } = await Preferences.get({ key: PUSH_PROMPTED_KEY });
+      if (!interactive && promptedBefore === '1') {
+        return null;
+      }
+      await Preferences.set({ key: PUSH_PROMPTED_KEY, value: '1' });
+      permissionStatus = await FirebaseMessaging.requestPermissions();
+    }
+
+    if (permissionStatus?.receive !== 'granted') {
+      return null;
+    }
+
+    const tokenRes = await FirebaseMessaging.getToken();
+    const token = tokenRes?.token;
+    if (!token) {
+      return null;
+    }
+
+    await registerPushDevice(token, Capacitor.getPlatform()).catch(() => {});
+    return token;
+  } catch (err) {
+    console.warn('Failed to register native push token:', err);
+    return null;
+  }
+}
 
 /**
  * Requests notification permission on native platforms if needed, obtains the FCM token,
@@ -12,17 +53,7 @@ export async function registerAiEventPush(eventId) {
   }
 
   try {
-    let permissionStatus = await FirebaseMessaging.checkPermissions();
-    if (permissionStatus?.receive !== 'granted') {
-      permissionStatus = await FirebaseMessaging.requestPermissions();
-    }
-
-    if (permissionStatus?.receive !== 'granted') {
-      return null;
-    }
-
-    const tokenRes = await FirebaseMessaging.getToken();
-    const token = tokenRes?.token;
+    const token = await registerDevicePushToken({ interactive: true });
     if (!token) {
       return null;
     }

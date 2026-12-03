@@ -23,6 +23,7 @@ import {
   normalizeInternalRoute,
   parseDeepLinkToRoute,
 } from './lib/installReferrer';
+import { registerDevicePushToken } from './lib/pushNotifications';
 
 const pageTransition = {
   initial: { opacity: 0, y: 20 },
@@ -137,6 +138,8 @@ function App() {
         }
       })
       .catch(() => {});
+
+    registerDevicePushToken().catch(() => {});
 
     FirebaseMessaging.addListener('notificationActionPerformed', (event) => {
       const route = resolvePushRoute(event);

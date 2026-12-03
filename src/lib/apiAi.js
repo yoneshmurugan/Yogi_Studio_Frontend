@@ -95,6 +95,58 @@ export async function unsubscribeAiEvent(eventId, deviceToken) {
   return data;
 }
 
+async function postAdminAiJson(path, body = {}, fallbackError = 'Request failed.') {
+  let token = await resolveAdminToken(false);
+  if (!token) {
+    throw new Error('Admin authentication required. Please log in again.');
+  }
+
+  const url = `${AI_API_BASE}${path}`;
+  const doPost = (bearerToken) =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`,
+      },
+      body: JSON.stringify(body),
+    });
+
+  let res = await doPost(token);
+  if (res.status === 401) {
+    const refreshed = await resolveAdminToken(true);
+    if (refreshed && refreshed !== token) {
+      token = refreshed;
+      res = await doPost(token);
+    }
+  }
+
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw new Error(data.error || data.message || fallbackError);
+  }
+  return data;
+}
+
+/**
+ * Registers a native device FCM token globally for test pushes and notifications.
+ */
+export async function registerPushDevice(deviceToken, platform) {
+  if (!deviceToken) return null;
+
+  const res = await fetch(`${AI_API_BASE}/public/push-devices/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceToken, platform }),
+  });
+
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw new Error(data.error || data.message || 'Failed to register push device.');
+  }
+  return data;
+}
+
 /**
  * Sends a manual FCM push notification to all guests subscribed to an AI event.
  */
@@ -103,37 +155,26 @@ export async function notifyAiEventGuests(eventId) {
   if (!cleanId) {
     throw new Error('Event ID is required to notify guests.');
   }
+  return postAdminAiJson(
+    `/admin/ai-events/${encodeURIComponent(cleanId)}/notify`,
+    {},
+    'Failed to send guest notifications.'
+  );
+}
 
-  let token = await resolveAdminToken(false);
-  if (!token) {
-    throw new Error('Admin authentication required. Please log in again.');
-  }
-
-  const url = `${AI_API_BASE}/admin/ai-events/${encodeURIComponent(cleanId)}/notify`;
-  const postNotify = (bearerToken) =>
-    fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearerToken}`,
-      },
-      body: JSON.stringify({}),
-    });
-
-  let res = await postNotify(token);
-  if (res.status === 401) {
-    const refreshed = await resolveAdminToken(true);
-    if (refreshed && refreshed !== token) {
-      token = refreshed;
-      res = await postNotify(token);
-    }
-  }
-
-  const data = await parseJsonSafe(res);
-  if (!res.ok) {
-    throw new Error(data.error || data.message || 'Failed to send guest notifications.');
-  }
-  return data;
+/**
+ * Sends a test push notification from Admin Dashboard to all devices or a specific event.
+ */
+export async function sendAdminTestPush({ eventId = '', title = '', body = '' } = {}) {
+  return postAdminAiJson(
+    '/admin/push/test',
+    {
+      eventId: String(eventId || '').trim() || undefined,
+      title: String(title || '').trim() || undefined,
+      body: String(body || '').trim() || undefined,
+    },
+    'Failed to trigger test push notification.'
+  );
 }
 
 /**
