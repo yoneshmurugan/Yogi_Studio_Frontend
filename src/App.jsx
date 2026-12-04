@@ -1,8 +1,9 @@
 import { Routes, Route, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
 import { FirebaseMessaging } from '@capacitor-firebase/messaging';
 import { StatusBar } from '@capacitor/status-bar';
 import Navigation from './components/Navigation/Navigation';
@@ -23,6 +24,14 @@ import {
   parseDeepLinkToRoute,
 } from './lib/installReferrer';
 import { registerDevicePushToken } from './lib/pushNotifications';
+import {
+  CUSTOMER_TOKEN_KEY,
+  getValidAdminToken,
+  getValidCustomerToken,
+  isJwtExpired,
+  persistCustomerToken,
+  registerCustomerPushToken,
+} from './lib/api';
 
 const pageTransition = {
   initial: { opacity: 0, y: 20 },
@@ -34,12 +43,13 @@ const pageTransition = {
 function App() {
   const location = useLocation();
   const navigate = useNavigate();
-  const currentRouteRef = useRef(`${location.pathname}${location.search || ''}`);
+  const currentRouteRef = useRef(`${location.pathname}${location.search || ''}${location.hash || ''}`);
   const lastDeepLinkRef = useRef({ route: null, at: 0 });
+  const checkingLoginRef = useRef(false);
 
   useEffect(() => {
-    currentRouteRef.current = `${location.pathname}${location.search || ''}`;
-  }, [location.pathname, location.search]);
+    currentRouteRef.current = `${location.pathname}${location.search || ''}${location.hash || ''}`;
+  }, [location.pathname, location.search, location.hash]);
 
   useEffect(() => {
     let isMounted = true;
@@ -89,9 +99,14 @@ function App() {
       ) {
         return;
       }
-      if (currentRouteRef.current === route) return;
+      const hasHash = route.includes('#');
+      if (currentRouteRef.current === route && !hasHash) return;
       lastDeepLinkRef.current = { route, at: now };
-      navigate(route);
+      if (hasHash) {
+        navigate(route, { state: { scrollTrigger: now } });
+      } else {
+        navigate(route);
+      }
     };
 
     const resolvePushRoute = (event) => {
@@ -138,7 +153,13 @@ function App() {
       .catch(() => {});
 
     if (Capacitor.isNativePlatform()) {
-      registerDevicePushToken().catch(() => {});
+      registerDevicePushToken()
+        .catch(() => {})
+        .finally(() => {
+          if (getValidCustomerToken()) {
+            registerCustomerPushToken().catch(() => {});
+          }
+        });
 
       FirebaseMessaging.addListener('notificationActionPerformed', (event) => {
         const route = resolvePushRoute(event);
@@ -189,12 +210,47 @@ function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleLogin = () => {
-    navigate('/login');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  const handleLogin = async () => {
+    if (checkingLoginRef.current) return;
+    checkingLoginRef.current = true;
+
+    try {
+      let customerToken = getValidCustomerToken();
+      if (!customerToken) {
+        try {
+          const { value } = await Preferences.get({ key: CUSTOMER_TOKEN_KEY });
+          if (value && !isJwtExpired(value)) {
+            await persistCustomerToken(value);
+            customerToken = value;
+          } else if (value && isJwtExpired(value)) {
+            await Preferences.remove({ key: CUSTOMER_TOKEN_KEY }).catch(() => {});
+          }
+        } catch {
+          // Ignore Preferences errors
+        }
+      }
+
+      if (customerToken) {
+        navigate('/client');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      const adminToken = await getValidAdminToken().catch(() => null);
+      if (adminToken) {
+        navigate('/admin/overview');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      navigate('/login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } finally {
+      checkingLoginRef.current = false;
+    }
   };
 
-  const handleLoginSuccess = (role) => {
+  const handleLoginSuccess = useCallback((role) => {
     if (role === 'admin') {
       navigate('/admin/overview');
     } else {
@@ -214,7 +270,7 @@ function App() {
       }
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }, [navigate]);
 
   const isFullPage = location.pathname.startsWith('/admin') || location.pathname.startsWith('/client');
   const showNav = !isFullPage;

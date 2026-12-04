@@ -83,6 +83,9 @@ export async function saveActiveSession(session) {
     descriptor: Array.isArray(session.descriptor) ? Array.from(session.descriptor) : [],
     matchedUrls: Array.from(new Set((session.matchedUrls || []).filter(Boolean))),
     newUrls: Array.from(new Set((session.newUrls || []).filter(Boolean))),
+    hasShownAll: Boolean(session.hasShownAll),
+    allEventUrls: Array.from(new Set((session.allEventUrls || []).filter(Boolean))),
+    downloadedUrls: Array.from(new Set((session.downloadedUrls || []).filter(Boolean))),
     lastCheckedAt: session.lastCheckedAt || null,
     updatedAt: session.updatedAt || new Date().toISOString(),
     pushToken: session.pushToken || null,
@@ -122,6 +125,13 @@ export async function loadActiveSession() {
       descriptor: Array.isArray(parsed.descriptor) ? parsed.descriptor : [],
       matchedUrls: Array.isArray(parsed.matchedUrls) ? parsed.matchedUrls.filter(Boolean) : [],
       newUrls: Array.isArray(parsed.newUrls) ? parsed.newUrls.filter(Boolean) : [],
+      hasShownAll: Boolean(parsed.hasShownAll),
+      allEventUrls: Array.isArray(parsed.allEventUrls)
+        ? Array.from(new Set(parsed.allEventUrls.filter(Boolean)))
+        : [],
+      downloadedUrls: Array.isArray(parsed.downloadedUrls)
+        ? Array.from(new Set(parsed.downloadedUrls.filter(Boolean)))
+        : [],
       lastCheckedAt: parsed.lastCheckedAt || null,
       updatedAt: parsed.updatedAt || null,
       pushToken: parsed.pushToken || null,
@@ -130,6 +140,35 @@ export async function loadActiveSession() {
     console.warn('Failed to load active AI session:', err);
     return null;
   }
+}
+
+/**
+ * Merges newly downloaded canonical photo URLs into the active session's downloadedUrls
+ * and persists the updated session.
+ */
+export async function markPhotosDownloaded(urls, fallbackEventId = null) {
+  const incoming = (Array.isArray(urls) ? urls : [urls]).filter(
+    (u) => typeof u === 'string' && u.trim().length > 0
+  );
+  if (incoming.length === 0) {
+    return loadActiveSession();
+  }
+
+  const existing = await loadActiveSession();
+  if (!existing && !fallbackEventId) {
+    return null;
+  }
+
+  const baseSession = existing || { eventId: String(fallbackEventId).trim() };
+  const mergedDownloaded = Array.from(
+    new Set([...(baseSession.downloadedUrls || []), ...incoming])
+  );
+
+  return saveActiveSession({
+    ...baseSession,
+    downloadedUrls: mergedDownloaded,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 /**

@@ -18,6 +18,8 @@ import {
   Bell,
   RefreshCw,
   AlertTriangle,
+  QrCode,
+  Upload,
 } from 'lucide-react';
 import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
@@ -40,7 +42,13 @@ import {
   removeCachedPhoto,
   revokeCachedObjectUrls,
   clearActiveSession,
+  markPhotosDownloaded,
 } from '../../lib/faceSession';
+import {
+  parseScannedQrTarget,
+  scanNativeQrCode,
+  createWebQrDecoder,
+} from '../../lib/qrScanner';
 import {
   registerAiEventPush,
   addAiPushForegroundListener,
@@ -248,6 +256,25 @@ async function fetchEventAiConfig(resolvedEventId) {
   return { allowShowAll: false };
 }
 
+async function fetchBatchPhotoUrls(batches = []) {
+  const batchLists = await Promise.all(
+    (batches || []).map(async (batch) => {
+      try {
+        const batchUrl =
+          batch.url || (batch.path ? await getDownloadURL(ref(storage, batch.path)) : null);
+        if (!batchUrl) return [];
+        const res = await fetch(batchUrl);
+        if (!res.ok) return [];
+        const batchData = await res.json();
+        return (batchData.photos || []).map((p) => p.photoUrl).filter(Boolean);
+      } catch {
+        return [];
+      }
+    })
+  );
+  return Array.from(new Set(batchLists.flat()));
+}
+
 /* ═══════════════════════════════════════════════════════════
    MAIN COMPONENT
    ═══════════════════════════════════════════════════════════ */
@@ -263,6 +290,7 @@ export default function FaceSearch() {
   const [matchedPhotos, setMatchedPhotos] = useState([]);
   const [displayUrlMap, setDisplayUrlMap] = useState({});
   const [newBadgeUrls, setNewBadgeUrls] = useState(() => new Set());
+  const [downloadedUrls, setDownloadedUrls] = useState(() => new Set());
   const [allowShowAll, setAllowShowAll] = useState(false);
   const [hasShownAll, setHasShownAll] = useState(false);
   const [isLoadingAll, setIsLoadingAll] = useState(false);
@@ -281,7 +309,13 @@ export default function FaceSearch() {
   const [pushToast, setPushToast] = useState(null);
   const [pushOptIn, setPushOptIn] = useState(true);
   const [isRemovingIndex, setIsRemovingIndex] = useState(false);
-  const [switchModal, setSwitchModal] = useState(null); // { oldEventId, newEventId }
+  const [switchModal, setSwitchModal] = useState(null); // { oldEventId, newEventId, autoTriggerCamera? }
+
+  // QR Scanner States
+  const [isQrScanning, setIsQrScanning] = useState(false);
+  const [isWebQrOpen, setIsWebQrOpen] = useState(false);
+  const [hasWebQrStream, setHasWebQrStream] = useState(false);
+  const [webQrError, setWebQrError] = useState('');
 
   // Custom JS Masonry State to bypass Safari CSS columns bugs
   const [columnsCount, setColumnsCount] = useState(
@@ -311,6 +345,25 @@ export default function FaceSearch() {
   const isCheckingUpdatesRef = useRef(false);
   const lastCheckAttemptRef = useRef(0);
   const shouldScrollResultsRef = useRef(false);
+  const activeEventIdRef = useRef(urlEventId);
+  const qrVideoRef = useRef(null);
+  const qrStreamRef = useRef(null);
+  const qrDecoderRef = useRef(null);
+  const qrFileInputRef = useRef(null);
+
+  const closeWebQrScanner = useCallback(() => {
+    if (qrStreamRef.current) {
+      qrStreamRef.current.getTracks().forEach((track) => track.stop());
+      qrStreamRef.current = null;
+    }
+    if (qrDecoderRef.current) {
+      qrDecoderRef.current.destroy();
+      qrDecoderRef.current = null;
+    }
+    setHasWebQrStream(false);
+    setIsWebQrOpen(false);
+    setWebQrError('');
+  }, []);
 
   const closeCamera = useCallback(() => {
     if (streamRef.current) {
@@ -328,19 +381,34 @@ export default function FaceSearch() {
   useEffect(() => {
     return () => {
       closeCamera();
+      closeWebQrScanner();
       revokeCachedObjectUrls();
     };
-  }, [closeCamera]);
+  }, [closeCamera, closeWebQrScanner]);
+
+  useEffect(() => {
+    activeEventIdRef.current = eventId;
+  }, [eventId]);
 
   const hydrateFromSession = useCallback(async (session) => {
     setActiveSession(session);
     setEventId(session.eventId);
-    setMatchedPhotos(session.matchedUrls || []);
+    activeEventIdRef.current = session.eventId;
+
+    const showAllActive = Boolean(
+      session.hasShownAll && Array.isArray(session.allEventUrls) && session.allEventUrls.length > 0
+    );
+    const restoredPhotos = showAllActive ? session.allEventUrls : session.matchedUrls || [];
+
+    setHasShownAll(showAllActive);
+    setMatchedPhotos(restoredPhotos);
     setNewBadgeUrls(new Set(session.newUrls || []));
+    setDownloadedUrls(new Set(session.downloadedUrls || []));
+    setHasDownloaded((session.downloadedUrls || []).length > 0);
     setStatus('complete');
     setErrorMsg('');
 
-    const resolved = await resolveCachedPhotoUrls(session.eventId, session.matchedUrls || []);
+    const resolved = await resolveCachedPhotoUrls(session.eventId, restoredPhotos);
     setDisplayUrlMap(resolved);
 
     fetchEventAiConfig(session.eventId)
@@ -350,7 +418,8 @@ export default function FaceSearch() {
 
   const runSilentManifestCheck = useCallback(async (sessionArg = null, { force = false } = {}) => {
     const session = sessionArg || (await loadActiveSession());
-    if (!session || !session.eventId || !Array.isArray(session.descriptor) || session.descriptor.length === 0) {
+    const hasDescriptor = Array.isArray(session?.descriptor) && session.descriptor.length > 0;
+    if (!session || !session.eventId || (!hasDescriptor && !session.hasShownAll)) {
       return;
     }
 
@@ -385,51 +454,84 @@ export default function FaceSearch() {
         return;
       }
 
-      const data = await matchAiFaces({
-        eventId: session.eventId,
-        manifestUrl: source.url,
-        selfieVector: session.descriptor,
-        since: session.lastCheckedAt || undefined,
-      });
+      let freshMatchUrls = [];
+      let checkedThrough = source.manifest.updatedAt || new Date().toISOString();
 
-      const returned = Array.isArray(data.newPhotos)
-        ? data.newPhotos
-        : Array.isArray(data.photos)
-          ? data.photos
-          : [];
-      const existingSet = new Set(session.matchedUrls || []);
-      const freshUrls = Array.from(new Set(returned.filter((u) => u && !existingSet.has(u))));
-      const nextCheckedAt =
-        data.checkedThrough || source.manifest.updatedAt || new Date().toISOString();
+      if (hasDescriptor) {
+        const data = await matchAiFaces({
+          eventId: session.eventId,
+          manifestUrl: source.url,
+          selfieVector: session.descriptor,
+          since: session.lastCheckedAt || undefined,
+        });
 
-      if (freshUrls.length > 0) {
-        const mergedUrls = [...freshUrls, ...(session.matchedUrls || [])];
+        const returned = Array.isArray(data.newPhotos)
+          ? data.newPhotos
+          : Array.isArray(data.photos)
+            ? data.photos
+            : [];
+        const existingMatchSet = new Set(session.matchedUrls || []);
+        freshMatchUrls = Array.from(new Set(returned.filter((u) => u && !existingMatchSet.has(u))));
+        checkedThrough = data.checkedThrough || checkedThrough;
+      }
+
+      let freshAllUrls = [];
+      if (session.hasShownAll) {
+        const unreadBatches = (source.manifest.batches || []).filter((batch) => {
+          if (!lastCheckedMs || !batch?.createdAt) return true;
+          const batchMs = new Date(batch.createdAt).getTime();
+          return Number.isNaN(batchMs) || batchMs > lastCheckedMs;
+        });
+
+        if (unreadBatches.length > 0) {
+          const unreadBatchUrls = await fetchBatchPhotoUrls(unreadBatches);
+          const existingAllSet = new Set(session.allEventUrls || []);
+          freshAllUrls = Array.from(new Set(unreadBatchUrls.filter((u) => u && !existingAllSet.has(u))));
+        }
+      }
+
+      const mergedMatchedUrls =
+        freshMatchUrls.length > 0
+          ? [...freshMatchUrls, ...(session.matchedUrls || [])]
+          : session.matchedUrls || [];
+      const mergedAllEventUrls = session.hasShownAll
+        ? [...freshAllUrls, ...(session.allEventUrls || [])]
+        : session.allEventUrls || [];
+
+      const activeFreshUrls = session.hasShownAll ? freshAllUrls : freshMatchUrls;
+
+      if (freshMatchUrls.length > 0 || freshAllUrls.length > 0) {
+        const urlsToCache = Array.from(new Set([...freshMatchUrls, ...freshAllUrls]));
+        const nextNewBadges = activeFreshUrls.length > 0 ? activeFreshUrls : session.newUrls || [];
         const updatedSession = await saveActiveSession({
           ...session,
-          matchedUrls: mergedUrls,
-          newUrls: freshUrls,
-          lastCheckedAt: nextCheckedAt,
+          matchedUrls: mergedMatchedUrls,
+          allEventUrls: mergedAllEventUrls,
+          newUrls: nextNewBadges,
+          lastCheckedAt: checkedThrough,
           updatedAt: new Date().toISOString(),
         });
 
         setActiveSession(updatedSession);
-        setMatchedPhotos(mergedUrls);
-        setNewBadgeUrls(new Set(freshUrls));
+        const displayedList = session.hasShownAll ? mergedAllEventUrls : mergedMatchedUrls;
+        setMatchedPhotos(displayedList);
+        setNewBadgeUrls(new Set(nextNewBadges));
 
-        const msg = `${freshUrls.length} new photo${freshUrls.length === 1 ? '' : 's'} found and added!`;
+        const addedCount = activeFreshUrls.length || freshMatchUrls.length;
+        const msg = `${addedCount} new photo${addedCount === 1 ? '' : 's'} found and added!`;
         setUpdateBanner({ tone: 'success', text: msg });
         setPushToast(msg);
         setTimeout(() => setPushToast(null), 5000);
 
         Haptics.notification({ type: NotificationType.Success }).catch(() => {});
 
-        await cacheMatchedPhotos(session.eventId, freshUrls);
-        const resolved = await resolveCachedPhotoUrls(session.eventId, mergedUrls);
+        await cacheMatchedPhotos(session.eventId, urlsToCache);
+        const resolved = await resolveCachedPhotoUrls(session.eventId, displayedList);
         setDisplayUrlMap(resolved);
       } else {
         const updatedSession = await saveActiveSession({
           ...session,
-          lastCheckedAt: nextCheckedAt,
+          lastCheckedAt: checkedThrough,
           updatedAt: new Date().toISOString(),
         });
         setActiveSession(updatedSession);
@@ -557,13 +659,14 @@ export default function FaceSearch() {
 
       setStatus('fetching');
       let source = resolvedSourceRef.current;
-      const cleanId = eventId ? eventId.trim() : '';
+      const cleanId = (activeEventIdRef.current || eventId || '').trim();
       if (!source || source.resolvedEventId.toLowerCase() !== cleanId.toLowerCase()) {
         source = await resolveEventSource(cleanId);
         resolvedSourceRef.current = source;
       }
 
       const resolvedEventId = source.resolvedEventId;
+      activeEventIdRef.current = resolvedEventId;
       const vectorArray = Array.from(descriptor);
 
       const payload =
@@ -597,6 +700,9 @@ export default function FaceSearch() {
         descriptor: vectorArray,
         matchedUrls: photos,
         newUrls: [],
+        hasShownAll: false,
+        allEventUrls: [],
+        downloadedUrls: [],
         lastCheckedAt: checkedThrough,
         updatedAt: new Date().toISOString(),
         pushToken,
@@ -606,6 +712,9 @@ export default function FaceSearch() {
       setEventId(resolvedEventId);
       setMatchedPhotos(photos);
       setNewBadgeUrls(new Set());
+      setDownloadedUrls(new Set());
+      setHasShownAll(false);
+      setHasDownloaded(false);
       shouldScrollResultsRef.current = true;
       setStatus('complete');
       Haptics.notification({ type: NotificationType.Success }).catch(() => {});
@@ -774,9 +883,16 @@ export default function FaceSearch() {
 
     if (activeSession) {
       const nextNewUrls = (activeSession.newUrls || []).filter((u) => u !== removedUrl);
+      const nextMatched = activeSession.hasShownAll
+        ? (activeSession.matchedUrls || []).filter((u) => u !== removedUrl)
+        : nextPhotos;
+      const nextAllEventUrls = activeSession.hasShownAll
+        ? nextPhotos
+        : activeSession.allEventUrls || [];
       const updated = await saveActiveSession({
         ...activeSession,
-        matchedUrls: nextPhotos,
+        matchedUrls: nextMatched,
+        allEventUrls: nextAllEventUrls,
         newUrls: nextNewUrls,
         updatedAt: new Date().toISOString(),
       }).catch(() => null);
@@ -847,6 +963,7 @@ export default function FaceSearch() {
     setDownloadProgress({ current: 0, total: matchedPhotos.length, statusText: '' });
 
     try {
+      const downloadedRemoteUrls = [];
       if (Capacitor.isNativePlatform()) {
         const blobItems = [];
         for (let idx = 0; idx < matchedPhotos.length; idx++) {
@@ -854,11 +971,15 @@ export default function FaceSearch() {
           const blob = await applyWatermark(getDisplayUrl(remoteUrl), remoteUrl);
           if (blob) {
             blobItems.push({ blob, filename: `${eventId}_YogiStudio_Photo_${idx + 1}.jpg` });
+            downloadedRemoteUrls.push(remoteUrl);
           }
           setDownloadProgress({ current: idx + 1, total: matchedPhotos.length, statusText: '' });
         }
         if (blobItems.length > 0) {
-          await saveMultipleFilesHelper(blobItems, 'Yogi Studio Memories');
+          const savedOk = await saveMultipleFilesHelper(blobItems, 'Yogi Studio Memories');
+          if (savedOk === false) {
+            downloadedRemoteUrls.length = 0;
+          }
         }
       } else {
         const zip = new JSZip();
@@ -867,6 +988,7 @@ export default function FaceSearch() {
           const blob = await applyWatermark(getDisplayUrl(remoteUrl), remoteUrl);
           if (blob) {
             zip.file(`${eventId}_YogiStudio_Photo_${idx + 1}.jpg`, blob);
+            downloadedRemoteUrls.push(remoteUrl);
           }
           setDownloadProgress({ current: idx + 1, total: matchedPhotos.length, statusText: '' });
         }
@@ -877,6 +999,19 @@ export default function FaceSearch() {
         });
         const zipBlob = await zip.generateAsync({ type: 'blob' });
         saveAs(zipBlob, `${eventId}_YogiStudio_Memories.zip`);
+      }
+
+      if (downloadedRemoteUrls.length > 0) {
+        const updatedSession = await markPhotosDownloaded(
+          downloadedRemoteUrls,
+          activeSession?.eventId || eventId
+        ).catch(() => null);
+        if (updatedSession) {
+          setActiveSession(updatedSession);
+          setDownloadedUrls(new Set(updatedSession.downloadedUrls || downloadedRemoteUrls));
+        } else {
+          setDownloadedUrls((prev) => new Set([...prev, ...downloadedRemoteUrls]));
+        }
       }
 
       Haptics.notification({ type: NotificationType.Success }).catch(() => {});
@@ -892,7 +1027,8 @@ export default function FaceSearch() {
 
   // Show All Event Images (supports both manifest.json batches and legacy face_index.json)
   const handleShowAllImages = async () => {
-    if (!eventId) return;
+    const targetId = (activeEventIdRef.current || eventId || '').trim();
+    if (!targetId) return;
     setIsLoadingAll(true);
     // Preserve intentional 15-second delay synced from main
     await new Promise((resolve) => setTimeout(resolve, 15000));
@@ -900,25 +1036,12 @@ export default function FaceSearch() {
     setStatus('checking');
     setErrorMsg('');
     try {
-      const source = await resolveEventSource(eventId);
+      const source = await resolveEventSource(targetId);
+      const resolvedEventId = source.resolvedEventId;
       let allUrls = [];
 
       if (source.type === 'manifest' && source.manifest) {
-        const batchLists = await Promise.all(
-          (source.manifest.batches || []).map(async (batch) => {
-            try {
-              const batchUrl = batch.url || (batch.path ? await getDownloadURL(ref(storage, batch.path)) : null);
-              if (!batchUrl) return [];
-              const res = await fetch(batchUrl);
-              if (!res.ok) return [];
-              const batchData = await res.json();
-              return (batchData.photos || []).map((p) => p.photoUrl).filter(Boolean);
-            } catch {
-              return [];
-            }
-          })
-        );
-        allUrls = Array.from(new Set(batchLists.flat()));
+        allUrls = await fetchBatchPhotoUrls(source.manifest.batches || []);
       } else {
         const res = await fetch(source.url);
         if (!res.ok) throw new Error('Failed to load event photos.');
@@ -926,12 +1049,41 @@ export default function FaceSearch() {
         allUrls = Array.from(new Set((data.photos || []).map((p) => p.photoUrl).filter(Boolean)));
       }
 
+      const existingSession =
+        activeSession && activeSession.eventId.toLowerCase() === resolvedEventId.toLowerCase()
+          ? activeSession
+          : await loadActiveSession().catch(() => null);
+      const baseSession =
+        existingSession && existingSession.eventId.toLowerCase() === resolvedEventId.toLowerCase()
+          ? existingSession
+          : {
+              eventId: resolvedEventId,
+              descriptor: [],
+              matchedUrls: [],
+              newUrls: [],
+              downloadedUrls: [],
+            };
+
+      const nextCheckedAt =
+        source.manifest?.updatedAt || baseSession.lastCheckedAt || new Date().toISOString();
+      const savedSession = await saveActiveSession({
+        ...baseSession,
+        eventId: resolvedEventId,
+        hasShownAll: true,
+        allEventUrls: allUrls,
+        lastCheckedAt: nextCheckedAt,
+        updatedAt: new Date().toISOString(),
+      });
+
+      setActiveSession(savedSession);
+      setEventId(resolvedEventId);
+      activeEventIdRef.current = resolvedEventId;
       setMatchedPhotos(allUrls);
       setHasShownAll(true);
       setStatus('complete');
 
-      cacheMatchedPhotos(source.resolvedEventId, allUrls).then(async () => {
-        const resolved = await resolveCachedPhotoUrls(source.resolvedEventId, allUrls);
+      cacheMatchedPhotos(resolvedEventId, allUrls).then(async () => {
+        const resolved = await resolveCachedPhotoUrls(resolvedEventId, allUrls);
         setDisplayUrlMap(resolved);
       });
 
@@ -941,21 +1093,107 @@ export default function FaceSearch() {
     } catch (err) {
       console.error(err);
       setErrorMsg('Failed to load images.');
-      setStatus('idle');
+      setStatus(activeSession ? 'complete' : 'idle');
     } finally {
       setIsLoadingAll(false);
     }
   };
 
+  const triggerCamera = useCallback(
+    async (overrideEventId = null) => {
+      const rawCandidate = typeof overrideEventId === 'string' ? overrideEventId : eventId;
+      const cleanTargetId = rawCandidate ? rawCandidate.trim() : '';
+      if (!cleanTargetId) {
+        setErrorMsg('Please enter an Event Code.');
+        return;
+      }
+
+      activeEventIdRef.current = cleanTargetId;
+      setEventId(cleanTargetId);
+      setErrorMsg('');
+      setUpdateBanner(null);
+      setStatus('checking');
+      setMatchedPhotos([]);
+      setDisplayUrlMap({});
+      setNewBadgeUrls(new Set());
+      setDownloadedUrls(new Set());
+      setHasShownAll(false);
+      setHasDownloaded(false);
+
+      try {
+        const source = await resolveEventSource(cleanTargetId);
+        resolvedSourceRef.current = source;
+        activeEventIdRef.current = source.resolvedEventId;
+        setEventId(source.resolvedEventId);
+
+        const cfg = await fetchEventAiConfig(source.resolvedEventId);
+        setAllowShowAll(cfg.allowShowAll);
+      } catch (error) {
+        setStatus('error');
+        setErrorMsg(error.message || 'Event not found. Double-check your Event Code.');
+        return;
+      }
+
+      setStatus('idle');
+
+      // Android: Use native Capacitor Camera (getUserMedia isn't reliable in Android WebView)
+      if (Capacitor.getPlatform() === 'android') {
+        try {
+          const image = await Camera.getPhoto({
+            quality: 92,
+            allowEditing: false,
+            resultType: CameraResultType.DataUrl,
+            source: CameraSource.Camera,
+            direction: CameraDirection.Front,
+            presentationStyle: 'fullscreen',
+            saveToGallery: false,
+          });
+          if (image.dataUrl) {
+            await processImageCapture(image.dataUrl);
+          }
+        } catch (err) {
+          if (err?.message?.includes('cancelled') || err?.message?.includes('cancel')) {
+            setStatus('idle');
+          } else {
+            console.error('Native camera error:', err);
+            setStatus('error');
+            setErrorMsg('Camera error. Please try again or use the file upload.');
+            fileInputRef.current?.click();
+          }
+        }
+        return;
+      }
+
+      // Web / iOS: Live Yogi AI Camera Assistant
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user' },
+        });
+        streamRef.current = stream;
+        setCameraMsg('Initializing AI engine...');
+        setCameraProgress(0);
+        goodFramesCount.current = 0;
+        setIsCameraOpen(true);
+      } catch {
+        Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+        console.warn('Camera denied/unavailable. Falling back to file upload.');
+        fileInputRef.current?.click();
+      }
+    },
+    [eventId, processImageCapture]
+  );
+
   const handleConfirmSwitchEvent = async () => {
     if (!switchModal) return;
     const nextEvent = switchModal.newEventId;
+    const shouldAutoCam = Boolean(switchModal.autoTriggerCamera);
     await clearActiveSession();
     setSwitchModal(null);
     setActiveSession(null);
     setMatchedPhotos([]);
     setDisplayUrlMap({});
     setNewBadgeUrls(new Set());
+    setDownloadedUrls(new Set());
     setUpdateBanner(null);
     setHasShownAll(false);
     setAllowShowAll(false);
@@ -964,7 +1202,12 @@ export default function FaceSearch() {
     setErrorMsg('');
     setStatus('idle');
     setEventId(nextEvent);
+    activeEventIdRef.current = nextEvent;
     resolvedSourceRef.current = null;
+
+    if (shouldAutoCam && nextEvent) {
+      await triggerCamera(nextEvent);
+    }
   };
 
   const handleCancelSwitchEvent = () => {
@@ -983,86 +1226,185 @@ export default function FaceSearch() {
       setMatchedPhotos([]);
       setDisplayUrlMap({});
       setNewBadgeUrls(new Set());
+      setDownloadedUrls(new Set());
+      setHasShownAll(false);
+      setAllowShowAll(false);
+      setHasDownloaded(false);
       setUpdateBanner(null);
       setStatus('idle');
       setEventId('');
+      activeEventIdRef.current = '';
       navigate('/');
     } finally {
       setIsRemovingIndex(false);
     }
   };
 
-  const triggerCamera = async () => {
-    if (!eventId || !eventId.trim()) {
-      setErrorMsg('Please enter an Event Code.');
-      return;
-    }
+  const handleScannedQrRaw = useCallback(
+    async (rawValue) => {
+      const target = parseScannedQrTarget(rawValue);
+      if (!target) {
+        setErrorMsg('Unrecognized QR code. Scan a Yogi Studio event or photo selection QR code.');
+        return;
+      }
 
-    setErrorMsg('');
-    setUpdateBanner(null);
-    setStatus('checking');
-    setMatchedPhotos([]);
-    setDisplayUrlMap({});
-    setNewBadgeUrls(new Set());
-    setHasShownAll(false);
+      setErrorMsg('');
 
-    try {
-      const source = await resolveEventSource(eventId);
-      resolvedSourceRef.current = source;
-      setEventId(source.resolvedEventId);
+      if (target.type === 'client') {
+        Haptics.notification({ type: NotificationType.Success }).catch(() => {});
+        navigate(target.route);
+        return;
+      }
 
-      const cfg = await fetchEventAiConfig(source.resolvedEventId);
-      setAllowShowAll(cfg.allowShowAll);
-    } catch (error) {
-      setStatus('error');
-      setErrorMsg(error.message || 'Event not found. Double-check your Event Code.');
-      return;
-    }
+      if (!target.eventId) {
+        setErrorMsg('This QR code does not contain an Event Code.');
+        return;
+      }
 
-    setStatus('idle');
+      Haptics.notification({ type: NotificationType.Success }).catch(() => {});
 
-    // Android: Use native Capacitor Camera (getUserMedia isn't reliable in Android WebView)
-    if (Capacitor.getPlatform() === 'android') {
-      try {
-        const image = await Camera.getPhoto({
-          quality: 92,
-          allowEditing: false,
-          resultType: CameraResultType.DataUrl,
-          source: CameraSource.Camera,
-          direction: CameraDirection.Front,
-          presentationStyle: 'fullscreen',
-          saveToGallery: false,
+      const existing = activeSession || (await loadActiveSession().catch(() => null));
+      if (existing && existing.eventId) {
+        if (existing.eventId.toLowerCase() === target.eventId.toLowerCase()) {
+          await hydrateFromSession(existing);
+          await runSilentManifestCheck(existing, { force: true });
+          return;
+        }
+        setSwitchModal({
+          oldEventId: existing.eventId,
+          newEventId: target.eventId,
+          autoTriggerCamera: true,
         });
-        if (image.dataUrl) {
-          await processImageCapture(image.dataUrl);
+        return;
+      }
+
+      setEventId(target.eventId);
+      activeEventIdRef.current = target.eventId;
+      await triggerCamera(target.eventId);
+    },
+    [activeSession, hydrateFromSession, navigate, runSilentManifestCheck, triggerCamera]
+  );
+
+  // Web QR camera decoding loop when modal is open
+  useEffect(() => {
+    if (!isWebQrOpen) return;
+
+    let cancelled = false;
+    let timerId = null;
+
+    if (!qrDecoderRef.current) {
+      qrDecoderRef.current = createWebQrDecoder();
+    }
+
+    const startAndLoop = async () => {
+      if (qrVideoRef.current && qrStreamRef.current) {
+        qrVideoRef.current.srcObject = qrStreamRef.current;
+        try {
+          await qrVideoRef.current.play();
+        } catch {
+          // Video playback may resolve automatically once metadata loads
+        }
+      }
+
+      const tick = async () => {
+        if (cancelled) return;
+        if (qrVideoRef.current && qrStreamRef.current && qrDecoderRef.current) {
+          try {
+            const decoded = await qrDecoderRef.current.decodeVideoFrame(qrVideoRef.current);
+            if (decoded && !cancelled) {
+              closeWebQrScanner();
+              await handleScannedQrRaw(decoded);
+              return;
+            }
+          } catch {
+            // Continue scanning frames
+          }
+        }
+        if (!cancelled) {
+          timerId = setTimeout(tick, 180);
+        }
+      };
+
+      timerId = setTimeout(tick, 200);
+    };
+
+    startAndLoop();
+
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
+  }, [isWebQrOpen, closeWebQrScanner, handleScannedQrRaw]);
+
+  const handleScanQrClick = async () => {
+    if (isProcessing || isQrScanning) return;
+    Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    setErrorMsg('');
+
+    if (Capacitor.isNativePlatform()) {
+      setIsQrScanning(true);
+      try {
+        const scanned = await scanNativeQrCode();
+        if (scanned) {
+          await handleScannedQrRaw(scanned);
         }
       } catch (err) {
-        if (err?.message?.includes('cancelled') || err?.message?.includes('cancel')) {
-          setStatus('idle');
-        } else {
-          console.error('Native camera error:', err);
-          setStatus('error');
-          setErrorMsg('Camera error. Please try again or use the file upload.');
-          fileInputRef.current?.click();
-        }
+        setErrorMsg(err?.message || 'Unable to open QR scanner.');
+      } finally {
+        setIsQrScanning(false);
       }
       return;
     }
 
-    // Web / iOS: Live Yogi AI Camera Assistant
+    setWebQrError('');
+    if (!qrDecoderRef.current) {
+      qrDecoderRef.current = createWebQrDecoder();
+    }
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user' },
-      });
-      streamRef.current = stream;
-      setCameraMsg('Initializing AI engine...');
-      setCameraProgress(0);
-      goodFramesCount.current = 0;
-      setIsCameraOpen(true);
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Live camera is unavailable in this browser. Upload a QR photo instead.');
+      }
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      }
+      qrStreamRef.current = stream;
+      setHasWebQrStream(true);
+      setIsWebQrOpen(true);
+    } catch (err) {
+      qrStreamRef.current = null;
+      setHasWebQrStream(false);
+      setWebQrError(
+        err?.message ||
+          'Camera access was denied or unavailable. You can still upload a QR code image below.'
+      );
+      setIsWebQrOpen(true);
+    }
+  };
+
+  const handleQrImageUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      if (!qrDecoderRef.current) {
+        qrDecoderRef.current = createWebQrDecoder();
+      }
+      const decoded = await qrDecoderRef.current.decodeImageFile(file);
+      if (!decoded) {
+        setWebQrError('No QR code found in that image. Try a clearer crop.');
+        return;
+      }
+      closeWebQrScanner();
+      await handleScannedQrRaw(decoded);
     } catch {
-      Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
-      console.warn('Camera denied/unavailable. Falling back to file upload.');
-      fileInputRef.current?.click();
+      setWebQrError('Could not read QR code from that image.');
     }
   };
 
@@ -1326,35 +1668,58 @@ export default function FaceSearch() {
                     <label className="block text-[10px] font-bold text-gray-600 mb-2.5 uppercase tracking-[0.25em]">
                       Event Code
                     </label>
-                    <div className="relative group">
-                      <input
-                        type="text"
-                        value={eventId}
-                        onChange={(e) => setEventId(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && eventId && !isProcessing && !isComplete) {
-                            e.preventDefault();
-                            triggerCamera();
-                          }
-                        }}
-                        placeholder="Enter your event code"
-                        className="w-full bg-[#050505] border border-zinc-800/60 rounded-xl px-4 py-3.5 text-white text-base focus:outline-none focus:border-gold/30 focus:shadow-[0_0_0_3px_rgba(255,215,0,0.04),0_0_25px_rgba(255,215,0,0.04)] transition-all placeholder:text-zinc-800 tracking-wide group-hover:border-zinc-700/80 disabled:opacity-60"
-                        disabled={isProcessing || isComplete}
-                      />
-                      <AnimatePresence>
-                        {eventId && (
-                          <motion.div
-                            initial={{ scale: 0, rotate: -90 }}
-                            animate={{ scale: 1, rotate: 0 }}
-                            exit={{ scale: 0, rotate: 90 }}
-                            className="absolute right-3 top-1/2 -translate-y-1/2"
-                          >
-                            <div className="w-6 h-6 bg-gold/10 rounded-full flex items-center justify-center border border-gold/20 shadow-[0_0_10px_rgba(255,215,0,0.1)]">
-                              <CheckCircle2 className="w-3 h-3 text-gold" />
-                            </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                    <div className={isComplete ? 'relative group' : 'flex items-center gap-2.5'}>
+                      <div className="relative group flex-1">
+                        <input
+                          type="text"
+                          value={eventId}
+                          onChange={(e) => setEventId(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && eventId && !isProcessing && !isComplete) {
+                              e.preventDefault();
+                              triggerCamera();
+                            }
+                          }}
+                          placeholder="Enter your event code"
+                          className="w-full bg-[#050505] border border-zinc-800/60 rounded-xl px-4 py-3.5 pr-11 text-white text-base focus:outline-none focus:border-gold/30 focus:shadow-[0_0_0_3px_rgba(255,215,0,0.04),0_0_25px_rgba(255,215,0,0.04)] transition-all placeholder:text-zinc-800 tracking-wide group-hover:border-zinc-700/80 disabled:opacity-60"
+                          disabled={isProcessing || isComplete}
+                        />
+                        <AnimatePresence>
+                          {eventId && (
+                            <motion.div
+                              initial={{ scale: 0, rotate: -90 }}
+                              animate={{ scale: 1, rotate: 0 }}
+                              exit={{ scale: 0, rotate: 90 }}
+                              className="absolute right-3 top-1/2 -translate-y-1/2"
+                            >
+                              <div className="w-6 h-6 bg-gold/10 rounded-full flex items-center justify-center border border-gold/20 shadow-[0_0_10px_rgba(255,215,0,0.1)]">
+                                <CheckCircle2 className="w-3 h-3 text-gold" />
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
+
+                      {!isComplete && (
+                        <motion.button
+                          type="button"
+                          whileTap={!isProcessing && !isQrScanning ? { scale: 0.94 } : {}}
+                          onClick={handleScanQrClick}
+                          disabled={isProcessing || isQrScanning}
+                          title="Scan Event QR Code"
+                          aria-label="Scan Event QR Code"
+                          className="flex-shrink-0 h-[50px] px-3.5 rounded-xl bg-gold/10 hover:bg-gold/20 border border-gold/35 hover:border-gold/60 text-gold flex items-center justify-center gap-1.5 transition-all shadow-[0_0_20px_rgba(212,175,55,0.08)] disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {isQrScanning ? (
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                          ) : (
+                            <QrCode className="w-5 h-5" />
+                          )}
+                          <span className="text-xs font-semibold tracking-wide hidden sm:inline">
+                            Scan QR
+                          </span>
+                        </motion.button>
+                      )}
                     </div>
                   </div>
 
@@ -1411,7 +1776,7 @@ export default function FaceSearch() {
                     <motion.button
                       whileTap={!isProcessing ? { scale: 0.97 } : {}}
                       whileHover={!isProcessing && eventId ? { boxShadow: '0 0 40px rgba(255,215,0,0.12)' } : {}}
-                      onClick={triggerCamera}
+                      onClick={() => triggerCamera()}
                       disabled={isProcessing || !eventId}
                       className="w-full relative overflow-hidden rounded-xl py-4 font-semibold text-base flex flex-col items-center justify-center disabled:cursor-not-allowed transition-all duration-300 gap-1"
                       style={{
@@ -1648,10 +2013,15 @@ export default function FaceSearch() {
                     .map(({ url, originalIdx }) => {
                       const displaySrc = getDisplayUrl(url);
                       const isNewPhoto = newBadgeUrls.has(url);
+                      const isDownloadedPhoto = downloadedUrls.has(url);
                       return (
                         <div
                           key={url}
-                          className="w-full rounded-xl md:rounded-2xl overflow-hidden cursor-pointer group relative shadow-[0_4px_20px_rgba(0,0,0,0.4)] transition-transform hover:scale-[1.01] duration-300 bg-zinc-950"
+                          className={`w-full rounded-xl md:rounded-2xl overflow-hidden cursor-pointer group relative transition-all hover:scale-[1.01] duration-300 bg-zinc-950 ${
+                            isDownloadedPhoto
+                              ? 'ring-2 ring-emerald-500 border border-emerald-400/70 shadow-[0_0_20px_rgba(16,185,129,0.25)]'
+                              : 'shadow-[0_4px_20px_rgba(0,0,0,0.4)]'
+                          }`}
                           onClick={() => setSelectedImageIdx(originalIdx)}
                         >
                           <img
@@ -1676,6 +2046,15 @@ export default function FaceSearch() {
                               <Search className="w-4 h-4 text-white" />
                             </div>
                           </div>
+
+                          {/* Downloaded badge */}
+                          {isDownloadedPhoto && (
+                            <div className="absolute bottom-2.5 left-2.5 z-10 pointer-events-none">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold tracking-wide bg-emerald-500/90 text-black px-2.5 py-0.5 rounded-full shadow-[0_2px_10px_rgba(16,185,129,0.4)] backdrop-blur-sm">
+                                Saved ✓
+                              </span>
+                            </div>
+                          )}
 
                           {/* Remove Photo */}
                           <div className="absolute top-2.5 right-2.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity duration-300">
@@ -1870,9 +2249,16 @@ export default function FaceSearch() {
           >
             {/* Top bar */}
             <div className="absolute top-0 left-0 right-0 p-4 flex items-center justify-between z-[60]">
-              <span className="text-white/30 text-sm font-medium bg-white/5 backdrop-blur-sm px-3 py-1.5 rounded-full border border-white/5">
-                {selectedImageIdx + 1} / {matchedPhotos.length}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-white/30 text-sm font-medium bg-white/5 backdrop-blur-sm px-3 py-1.5 rounded-full border border-white/5">
+                  {selectedImageIdx + 1} / {matchedPhotos.length}
+                </span>
+                {downloadedUrls.has(matchedPhotos[selectedImageIdx]) && (
+                  <span className="text-[11px] font-bold bg-emerald-500/90 text-black px-2.5 py-1 rounded-full shadow">
+                    Saved ✓
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-3">
                 <button
                   disabled={isSingleDownloading}
@@ -1885,19 +2271,35 @@ export default function FaceSearch() {
                       const remoteUrl = matchedPhotos[selectedImageIdx];
                       const displayUrl = getDisplayUrl(remoteUrl);
                       const blob = await applyWatermark(displayUrl, remoteUrl);
+                      let savedOk = false;
                       if (blob) {
-                        await saveFileHelper(
+                        savedOk = await saveFileHelper(
                           blob,
                           `${eventId}_Photo_${selectedImageIdx + 1}.jpg`,
                           'Yogi Studio Photo'
                         );
                       } else {
                         const rawBlob = await fetch(remoteUrl).then((r) => r.blob());
-                        await saveFileHelper(
+                        savedOk = await saveFileHelper(
                           rawBlob,
                           `${eventId}_Photo_${selectedImageIdx + 1}.jpg`,
                           'Yogi Studio Photo'
                         );
+                      }
+                      if (savedOk !== false && remoteUrl) {
+                        const updatedSession = await markPhotosDownloaded(
+                          [remoteUrl],
+                          activeSession?.eventId || eventId
+                        ).catch(() => null);
+                        if (updatedSession) {
+                          setActiveSession(updatedSession);
+                          setDownloadedUrls(
+                            new Set(updatedSession.downloadedUrls || [remoteUrl])
+                          );
+                        } else {
+                          setDownloadedUrls((prev) => new Set([...prev, remoteUrl]));
+                        }
+                        setHasDownloaded(true);
                       }
                       Haptics.notification({ type: NotificationType.Success }).catch(() => {});
                     } finally {
@@ -2046,6 +2448,102 @@ export default function FaceSearch() {
       </AnimatePresence>
 
       <img ref={imgRef} className="hidden" alt="" />
+
+      {/* Web QR Code Scanner Modal */}
+      <AnimatePresence>
+        {isWebQrOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[95] flex items-center justify-center p-4 bg-black/90 backdrop-blur-md"
+            onClick={closeWebQrScanner}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 12 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-[#0b0b0b] border border-gold/30 rounded-3xl overflow-hidden shadow-2xl"
+            >
+              <div className="px-5 py-4 border-b border-zinc-800/80 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <QrCode className="w-5 h-5 text-gold" />
+                  <h3 className="text-white font-serif text-lg">Scan Event QR Code</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeWebQrScanner}
+                  className="w-8 h-8 rounded-full bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white flex items-center justify-center transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                {hasWebQrStream ? (
+                  <div className="relative w-full aspect-square rounded-2xl overflow-hidden bg-black border border-zinc-800">
+                    <video
+                      ref={qrVideoRef}
+                      playsInline
+                      muted
+                      className="w-full h-full object-cover"
+                    />
+                    <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                      <div className="w-56 h-56 rounded-2xl border-2 border-gold/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.48)] relative overflow-hidden">
+                        <motion.div
+                          animate={{ top: ['6%', '94%', '6%'] }}
+                          transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
+                          className="absolute left-2 right-2 h-[2px] bg-gold shadow-[0_0_12px_rgba(212,175,55,0.9)]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-6 rounded-2xl bg-[#050505] border border-zinc-800 text-center space-y-2">
+                    <QrCode className="w-10 h-10 text-gold/70 mx-auto" />
+                    <p className="text-sm text-zinc-300">
+                      Live webcam preview unavailable
+                    </p>
+                  </div>
+                )}
+
+                {webQrError && (
+                  <p className="text-xs text-amber-300 bg-amber-950/30 border border-amber-800/40 rounded-xl px-3.5 py-2.5 text-center">
+                    {webQrError}
+                  </p>
+                )}
+
+                <input
+                  ref={qrFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleQrImageUpload}
+                  className="hidden"
+                />
+
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => qrFileInputRef.current?.click()}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-medium flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Upload className="w-4 h-4 text-gold" />
+                    <span>Upload QR Image</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeWebQrScanner}
+                    className="py-2.5 px-4 rounded-xl bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-white text-xs font-medium transition-colors"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Live AI Camera Assistant */}
       <AnimatePresence>

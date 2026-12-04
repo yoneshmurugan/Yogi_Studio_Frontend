@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Heart, X, Eye } from 'lucide-react';
+import { queueCachePhoto, useCachedImageSrc } from '../../lib/clientCache';
 
 const FILTERS = [
   { id: 'all',        label: 'All',         icon: null },
@@ -18,7 +19,9 @@ const item = {
   visible: { opacity: 1, scale: 1, transition: { type: 'spring', damping: 18, stiffness: 120 } },
 };
 
-function PhotoCard({ photo, isSelected, isRejected, onToggleSelect, onToggleReject, onOpenLightbox }) {
+function PhotoCard({ eventId, photo, isSelected, isRejected, onToggleSelect, onToggleReject, onOpenLightbox }) {
+  const resolvedSrc = useCachedImageSrc(eventId, photo?.url);
+
   return (
     <motion.div
       layout
@@ -29,10 +32,13 @@ function PhotoCard({ photo, isSelected, isRejected, onToggleSelect, onToggleReje
       {/* Main image — click opens lightbox */}
       <div className="w-full h-full">
         <motion.img
-          src={photo.url}
+          src={resolvedSrc}
           alt={photo.name || photo.filename || 'Photo'}
           loading="lazy"
           decoding="async"
+          onLoad={() => {
+            if (eventId && photo?.url) queueCachePhoto(eventId, photo.url);
+          }}
           className={`w-full h-full object-cover transition-all duration-300
             ${isSelected ? 'brightness-75 scale-[0.98]' : isRejected ? 'brightness-50 grayscale scale-[0.96]' : 'group-hover:scale-105'}
           `}
@@ -88,7 +94,7 @@ function PhotoCard({ photo, isSelected, isRejected, onToggleSelect, onToggleReje
   );
 }
 
-export default function PhotoGrid({ photos, selectedIds, rejectedIds, onToggleSelect, onToggleReject, onOpenLightbox }) {
+export default function PhotoGrid({ eventId, photos, selectedIds, rejectedIds, onToggleSelect, onToggleReject, onOpenLightbox }) {
   const [activeFilter, setActiveFilter] = useState('all');
 
   const filteredPhotos = photos.filter((p) => {
@@ -152,6 +158,7 @@ export default function PhotoGrid({ photos, selectedIds, rejectedIds, onToggleSe
             {filteredPhotos.map((photo) => (
               <PhotoCard
                 key={photo.id}
+                eventId={eventId}
                 photo={photo}
                 isSelected={selectedIds.has(photo.id)}
                 isRejected={rejectedIds.has(photo.id)}

@@ -4,13 +4,17 @@ import { LogIn, Eye, EyeOff, AlertCircle, Phone, KeyRound, ArrowLeft } from 'luc
 import { RecaptchaVerifier, signInWithPhoneNumber, signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from '../../lib/firebase';
 import {
-  ADMIN_AUTH_KEY,
-  ADMIN_TOKEN_KEY,
+  CUSTOMER_TOKEN_KEY,
   clearAdminSession,
   getValidAdminToken,
   getValidCustomerToken,
+  isJwtExpired,
+  persistAdminSession,
+  persistCustomerToken,
+  registerCustomerPushToken,
 } from '../../lib/api';
 import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import GoldButton from '../ui/GoldButton';
 import yogiLogo from '../../assets/yogi-logo-removebg-preview.png';
@@ -40,13 +44,29 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
   // Auto-login check (only if customer JWT or admin Firebase session is still valid)
   useEffect(() => {
     let active = true;
-    const clientToken = getValidCustomerToken();
-    if (clientToken) {
-      onLoginSuccess('customer');
-      return;
-    }
 
     (async () => {
+      let clientToken = getValidCustomerToken();
+      if (!clientToken) {
+        try {
+          const { value } = await Preferences.get({ key: CUSTOMER_TOKEN_KEY });
+          if (value && !isJwtExpired(value)) {
+            await persistCustomerToken(value);
+            clientToken = value;
+          } else if (value && isJwtExpired(value)) {
+            await Preferences.remove({ key: CUSTOMER_TOKEN_KEY }).catch(() => {});
+          }
+        } catch {
+          // Ignore Preferences fallback errors
+        }
+      }
+
+      if (!active) return;
+      if (clientToken) {
+        onLoginSuccess('customer');
+        return;
+      }
+
       const adminToken = await getValidAdminToken();
       if (active && adminToken) {
         onLoginSuccess('admin');
@@ -61,12 +81,12 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
   // Clear stale reCAPTCHA instances (important for React Hot Reload)
   useEffect(() => {
     if (window.recaptchaVerifier) {
-      try { window.recaptchaVerifier.clear(); } catch (e) {}
+      try { window.recaptchaVerifier.clear(); } catch { /* ignore stale verifier cleanup */ }
       window.recaptchaVerifier = null;
     }
     return () => {
       if (window.recaptchaVerifier) {
-        try { window.recaptchaVerifier.clear(); } catch (e) {}
+        try { window.recaptchaVerifier.clear(); } catch { /* ignore stale verifier cleanup */ }
         window.recaptchaVerifier = null;
       }
     };
@@ -85,7 +105,7 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
     if (!window.recaptchaVerifier) {
       window.recaptchaVerifier = new RecaptchaVerifier(auth, 'recaptcha-container', {
         'size': 'invisible',
-        'callback': (response) => {
+        'callback': () => {
           // reCAPTCHA solved, allow signInWithPhoneNumber.
         }
       });
@@ -211,7 +231,8 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
         const data = await response.json();
         
         if (response.ok) {
-          localStorage.setItem('studio_session_token', data.token);
+          await persistCustomerToken(data.token);
+          registerCustomerPushToken(data.token, { interactive: true }).catch(() => {});
           setIsLoading(false);
           onLoginSuccess('customer');
         } else {
@@ -252,16 +273,15 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
         throw new Error('Failed to retrieve authentication token. Please try again.');
       }
 
-      // Clear any stale customer/sessionStorage tokens and persist admin session in localStorage
-      clearAdminSession();
-      localStorage.setItem(ADMIN_TOKEN_KEY, idToken);
-      localStorage.setItem(ADMIN_AUTH_KEY, 'true');
+      // Clear any stale sessionStorage tokens and persist admin session in localStorage + Preferences
+      await clearAdminSession();
+      await persistAdminSession(idToken);
 
       setIsLoading(false);
       onLoginSuccess('admin');
     } catch (err) {
       console.error("Admin Login Error:", err);
-      clearAdminSession();
+      await clearAdminSession();
       setError(err.message || 'Invalid admin credentials or unauthorized.');
       setIsLoading(false);
     }

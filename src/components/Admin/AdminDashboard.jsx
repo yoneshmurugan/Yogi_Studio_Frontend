@@ -2,14 +2,15 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import {
-  LayoutDashboard, UserPlus, Images, Users,
+  LayoutDashboard, UserPlus, Images, Users, Megaphone,
   ChevronLeft, ChevronRight, LogOut, Camera, Menu, X, Bell, CheckCheck, FolderCheck, Clock
 } from 'lucide-react';
-import AdminOverview    from './AdminOverview';
-import AddUserSection   from './AddUserSection';
-import PortfolioManager from './PortfolioManager';
-import UserManagement   from './UserManagement';
-import AIPhotoModel     from './AIPhotoModel';
+import AdminOverview       from './AdminOverview';
+import AddUserSection      from './AddUserSection';
+import PortfolioManager    from './PortfolioManager';
+import UserManagement      from './UserManagement';
+import AIPhotoModel        from './AIPhotoModel';
+import NotificationManager from './NotificationManager';
 import { ref, deleteObject, listAll } from 'firebase/storage';
 import { signOut } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
@@ -65,11 +66,12 @@ void [seedUsers, seedEvents, seedFolders];
 
 // ── Nav items ─────────────────────────────────────────────────────────────────
 const navItems = [
-  { id: 'overview',  label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'aimodel',   label: 'AI Photo Model', icon: Camera },
-  { id: 'adduser',   label: 'Add User',  icon: UserPlus },
-  { id: 'portfolio', label: 'Portfolio', icon: Images },
-  { id: 'users',     label: 'Users',     icon: Users },
+  { id: 'overview',      label: 'Dashboard',      icon: LayoutDashboard },
+  { id: 'aimodel',       label: 'AI Photo Model', icon: Camera },
+  { id: 'adduser',       label: 'Add User',       icon: UserPlus },
+  { id: 'portfolio',     label: 'Portfolio',      icon: Images },
+  { id: 'users',         label: 'Users',          icon: Users },
+  { id: 'notifications', label: 'Notifications',  icon: Megaphone },
 ];
 
 function SidebarContent({
@@ -917,6 +919,9 @@ export default function AdminDashboard() {
                     onAcknowledgeFolder={handleAcknowledgeFolderLocal}
                     onRefreshData={() => fetchDashboardData({ silent: true })}
                   />
+                } />
+                <Route path="notifications" element={
+                  <NotificationManager users={users} events={events} />
                 } />
                 <Route path="*" element={<Navigate to="overview" replace />} />
               </Routes>

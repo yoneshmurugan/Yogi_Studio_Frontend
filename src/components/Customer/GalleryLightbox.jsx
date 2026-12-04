@@ -2,8 +2,9 @@ import { useEffect, useCallback, useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Heart, X, ChevronLeft, ChevronRight, ZoomIn, ZoomOut,
-  RotateCcw, Keyboard, MessageSquare, Check, ChevronDown, ChevronUp, Smartphone
+  Keyboard, MessageSquare, ChevronDown, ChevronUp, Smartphone
 } from 'lucide-react';
+import { queueCachePhoto, useCachedImageSrc } from '../../lib/clientCache';
 
 // ── Haptic-like burst animation for select/reject ─────────────────────────────
 function ActionBurst({ type }) {
@@ -21,27 +22,37 @@ function ActionBurst({ type }) {
 }
 
 export default function GalleryLightbox({
+  eventId,
   photos, startIndex,
   selectedIds, rejectedIds, comments = {},
   onSelect, onReject, onComment,
   onClose
 }) {
   const [index, setIndex]     = useState(startIndex);
-  const [burst, setBurst]     = useState(null);   // 'select' | 'reject' | null
+  const [burst, setBurst]     = useState(null);   // { type: 'select' | 'reject', id: number } | null
   const [commentOpen, setCommentOpen] = useState(false);
-  const [commentText, setCommentText] = useState('');
+  const [commentText, setCommentText] = useState(() => comments[photos[startIndex]?.id] || '');
   const [showActions, setShowActions] = useState(true);
   const [zoomed, setZoomed]   = useState(false);
   const [showHints, setShowHints] = useState(true);
   const [dir, setDir]         = useState(0);      // -1 prev, 1 next
+  const burstCounterRef       = useRef(0);
 
-  // When changing photo, load its comment and close comment box
-  useEffect(() => {
-    setCommentText(comments[photos[index]?.id] || '');
+  const photo        = photos[index];
+  const savedComment = comments[photo?.id] || '';
+
+  // Sync draft comment and close comment box when switching photos or comments prop updates
+  const [prevPhotoSync, setPrevPhotoSync] = useState(() => ({
+    photoId: photos[startIndex]?.id,
+    savedComment: comments[photos[startIndex]?.id] || '',
+  }));
+  if (photo?.id !== prevPhotoSync.photoId || savedComment !== prevPhotoSync.savedComment) {
+    setPrevPhotoSync({ photoId: photo?.id, savedComment });
+    setCommentText(savedComment);
     setCommentOpen(false);
-  }, [index, photos, comments]);
+  }
 
-  const photo      = photos[index];
+  const resolvedPhotoSrc = useCachedImageSrc(eventId, photo?.url);
   const isSelected = selectedIds.has(photo.id);
   const isRejected = rejectedIds.has(photo.id);
   const total      = photos.length;
@@ -64,22 +75,23 @@ export default function GalleryLightbox({
     setZoomed(false);
   }, [total]);
 
-  const triggerBurst = (type) => {
-    setBurst(type);
+  const triggerBurst = useCallback((type) => {
+    burstCounterRef.current += 1;
+    setBurst({ type, id: burstCounterRef.current });
     setTimeout(() => setBurst(null), 500);
-  };
+  }, []);
 
   const handleSelect = useCallback(() => {
     onSelect(photo.id);
     triggerBurst('select');
     setTimeout(goNext, 300);
-  }, [photo.id, onSelect, goNext]);
+  }, [photo.id, onSelect, goNext, triggerBurst]);
 
   const handleReject = useCallback(() => {
     onReject(photo.id);
     triggerBurst('reject');
     setTimeout(goNext, 300);
-  }, [photo.id, onReject, goNext]);
+  }, [photo.id, onReject, goNext, triggerBurst]);
 
   // Mobile-friendly double tap detection
   const lastTapRef = useRef(0);
@@ -167,12 +179,15 @@ export default function GalleryLightbox({
           >
             {/* Burst animation */}
             <AnimatePresence>
-              {burst && <ActionBurst key={burst + Date.now()} type={burst} />}
+              {burst && <ActionBurst key={burst.id} type={burst.type} />}
             </AnimatePresence>
 
             <motion.img
-              src={photo.url}
+              src={resolvedPhotoSrc}
               alt={photo.filename}
+              onLoad={() => {
+                if (eventId && photo?.url) queueCachePhoto(eventId, photo.url);
+              }}
               animate={zoomed ? { scale: 1.6 } : { scale: 1 }}
               transition={{ duration: 0.3 }}
               className={`max-w-full max-h-full object-contain rounded-xl select-none cursor-grab active:cursor-grabbing transition-all duration-300 ${borderColor}`}

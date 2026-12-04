@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLocation } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import Hero from './SmoothScrollHero';
 import ServicesSection from './ServicesSection';
 import CinematicSequence from './CinematicSequence';
@@ -24,10 +24,20 @@ import preloaderFallback from '../../assets/Loader.mp4';
 const PRELOADER_VIDEO_URL = "https://ik.imagekit.io/yogistudio/Loader.mp4";
 
 export default function LandingPage() {
+  const location = useLocation();
   const [showPreloader, setShowPreloader] = useState(() => {
-    // Only show preloader once per session
+    // Only show preloader once per session, and skip blocking deep-linked hash targets
+    if (location.hash) {
+      try {
+        sessionStorage.setItem('preloaderShown', 'true');
+      } catch {
+        // Ignore storage access errors
+      }
+      return false;
+    }
     return !sessionStorage.getItem('preloaderShown');
   });
+  const isPreloaderVisible = showPreloader && !location.hash;
   const [activeCategory, setActiveCategory] = useState('All');
   const [albumOpen, setAlbumOpen] = useState(false);
   const [activeAlbumPhotos, setActiveAlbumPhotos] = useState([]);
@@ -38,43 +48,51 @@ export default function LandingPage() {
   const [photoLightboxOpen, setPhotoLightboxOpen] = useState(false);
   const [photoLightboxIndex, setPhotoLightboxIndex] = useState(0);
 
-  const [portfolioItems, setPortfolioItems] = useState([]);
-  const [randomizedAllItems, setRandomizedAllItems] = useState([]);
+  const queryClient = useQueryClient();
+  const [randomizedAllItems, setRandomizedAllItems] = useState(() => {
+    const cached = queryClient.getQueryData(['portfolio', 'items']);
+    if (!Array.isArray(cached) || cached.length === 0) return [];
+    return [...cached].sort(() => 0.5 - Math.random()).slice(0, 15);
+  });
   const portfolioRef = useRef(null);
-  const location = useLocation();
 
   useEffect(() => {
-    if (location.hash) {
-      setTimeout(() => {
-        const id = location.hash.replace('#', '');
+    if (!location.hash || isPreloaderVisible) return;
+
+    const id = location.hash.replace('#', '');
+    let rafId = null;
+    const timer = setTimeout(() => {
+      rafId = requestAnimationFrame(() => {
         const element = document.getElementById(id);
         if (element) {
-          element.scrollIntoView();
+          element.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
-      }, 300);
-    }
-  }, [location.hash]);
+      });
+    }, 180);
+
+    return () => {
+      clearTimeout(timer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [location.hash, location.key, location.state, isPreloaderVisible]);
 
   const { data: portfolioData } = useQuery({
     queryKey: ['portfolio', 'items'],
     queryFn: async () => {
       const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/public/portfolio`);
       const data = await res.json();
-      return data.items || [];
+      const items = data.items || [];
+      setRandomizedAllItems((prev) => {
+        if (prev.length > 0) return prev; // Prevent reshuffling on background refetch
+        const shuffled = [...items].sort(() => 0.5 - Math.random());
+        return shuffled.slice(0, 15);
+      });
+      return items;
     },
     staleTime: 1000 * 60 * 10, // 10 minutes cache specifically for landing page
   });
 
-  useEffect(() => {
-    if (portfolioData) {
-      setPortfolioItems(portfolioData);
-      setRandomizedAllItems(prev => {
-        if (prev.length > 0) return prev; // Prevent reshuffling on background refetch
-        const shuffled = [...portfolioData].sort(() => 0.5 - Math.random());
-        return shuffled.slice(0, 15);
-      });
-    }
-  }, [portfolioData]);
+  const portfolioItems = useMemo(() => portfolioData || [], [portfolioData]);
 
   // Dynamically extract unique event names from portfolio items
   const categories = useMemo(() => {
@@ -106,9 +124,9 @@ export default function LandingPage() {
   };
 
   return (
-    <div className={showPreloader ? "h-screen overflow-hidden bg-black" : ""}>
+    <div className={isPreloaderVisible ? "h-screen overflow-hidden bg-black" : ""}>
       <VideoPreloader 
-        isVisible={showPreloader}
+        isVisible={isPreloaderVisible}
         videoUrl={PRELOADER_VIDEO_URL} 
         fallbackUrl={preloaderFallback}
         onComplete={() => {
@@ -119,7 +137,7 @@ export default function LandingPage() {
 
       <motion.div
         initial={{ opacity: 0 }}
-        animate={{ opacity: showPreloader ? 0 : 1 }}
+        animate={{ opacity: isPreloaderVisible ? 0 : 1 }}
         transition={{ duration: 0.8, ease: "easeInOut" }}
       >
         <Hero />
