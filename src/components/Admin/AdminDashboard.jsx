@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import {
-  LayoutDashboard, UserPlus, Images, Users, Megaphone,
+  LayoutDashboard, UserPlus, Images, Users, Megaphone, Briefcase,
   ChevronLeft, ChevronRight, LogOut, Camera, Menu, X, Bell, CheckCheck, FolderCheck, Clock
 } from 'lucide-react';
 import AdminOverview       from './AdminOverview';
@@ -10,6 +10,7 @@ import AddUserSection      from './AddUserSection';
 import PortfolioManager    from './PortfolioManager';
 import UserManagement      from './UserManagement';
 import AIPhotoModel        from './AIPhotoModel';
+import CRMManager          from './CRMManager';
 import NotificationManager from './NotificationManager';
 import { ref, deleteObject, listAll } from 'firebase/storage';
 import { signOut } from 'firebase/auth';
@@ -24,6 +25,10 @@ import {
   markAdminNotificationRead,
   markAllAdminNotificationsRead,
 } from '../../lib/api';
+import {
+  registerAdminPushToken,
+  unregisterAdminPushToken,
+} from '../../lib/apiLeads';
 
 function formatNotifTimeAgo(iso) {
   if (!iso) return '';
@@ -67,6 +72,7 @@ void [seedUsers, seedEvents, seedFolders];
 // ── Nav items ─────────────────────────────────────────────────────────────────
 const navItems = [
   { id: 'overview',      label: 'Dashboard',      icon: LayoutDashboard },
+  { id: 'crm',           label: 'CRM Management', icon: Briefcase },
   { id: 'aimodel',       label: 'AI Photo Model', icon: Camera },
   { id: 'adduser',       label: 'Add User',       icon: UserPlus },
   { id: 'portfolio',     label: 'Portfolio',      icon: Images },
@@ -190,6 +196,9 @@ export default function AdminDashboard() {
   const activeTab = pathParts[2] || 'overview';
 
   const handleLogout = async () => {
+    if (Capacitor.isNativePlatform()) {
+      await unregisterAdminPushToken().catch(() => {});
+    }
     clearAdminSession();
     try {
       if (Capacitor.isNativePlatform()) {
@@ -293,6 +302,9 @@ export default function AdminDashboard() {
       await Promise.all([fetchDashboardData(), fetchNotifications({ isPoll: false })]);
     };
     init();
+    if (Capacitor.isNativePlatform()) {
+      registerAdminPushToken().catch(() => {});
+    }
     return () => {
       active = false;
     };
@@ -862,6 +874,13 @@ export default function AdminDashboard() {
                   />
                 } />
                 <Route path="aimodel" element={<AIPhotoModel />} />
+                <Route path="crm" element={
+                  <CRMManager
+                    users={users}
+                    events={events}
+                    onRefreshData={() => fetchDashboardData({ silent: true })}
+                  />
+                } />
                 <Route path="portfolio" element={<PortfolioManager />} />
                 <Route path="users" element={
                   <UserManagement

@@ -1,12 +1,14 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Upload, Camera, Loader2, CheckCircle2, AlertCircle, Trash2, Folder, ChevronDown, QrCode, Download, X, Share2, Edit2, Bell } from 'lucide-react';
+import { Upload, Camera, Loader2, CheckCircle2, AlertCircle, Trash2, Folder, ChevronDown, QrCode, Download, X, Share2, Edit2, Bell, Users, ArrowRight } from 'lucide-react';
 import QRCodeStyling from 'qr-code-styling';
 import * as htmlToImage from 'html-to-image';
 import { ref, uploadBytes, getDownloadURL, uploadString, listAll, deleteObject } from 'firebase/storage';
 import { storage } from '../../lib/firebase';
 import { extractAllFaces } from '../../lib/faceApi';
 import { notifyAiEventGuests } from '../../lib/apiAi';
+import { getAdminAiEventStats } from '../../lib/apiLeads';
 import appStoreLogo from '../../assets/appstore.png';
 
 const WEBSITE_URL = (import.meta.env.VITE_WEBSITE_URL || 'https://www.yogidigitalstudio.in').replace(/\/+$/, '');
@@ -66,6 +68,7 @@ async function fetchJsonFromRef(storageRef) {
 }
 
 export default function AIPhotoModel() {
+  const navigate = useNavigate();
   const [eventId, setEventId] = useState('');
   const [files, setFiles] = useState([]);
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
@@ -84,6 +87,7 @@ export default function AIPhotoModel() {
   const [isDownloadingSmall, setIsDownloadingSmall] = useState(false);
   const [isDownloadingLarge, setIsDownloadingLarge] = useState(false);
   const [notifyStates, setNotifyStates] = useState({});
+  const [statsByEvent, setStatsByEvent] = useState({});
 
   const canvasRef = useRef(null);
   const dropdownRef = useRef(null);
@@ -154,7 +158,11 @@ export default function AIPhotoModel() {
     setIsLoadingEvents(true);
     try {
       const eventsRef = ref(storage, 'events');
-      const result = await listAll(eventsRef);
+      const [result, statsRes] = await Promise.all([
+        listAll(eventsRef),
+        getAdminAiEventStats().catch(() => ({ statsByEvent: {} })),
+      ]);
+      setStatsByEvent(statsRes?.statsByEvent || {});
       // folders is a reserved prefix for portfolio
       const validEvents = result.prefixes
         .map((p) => p.name)
@@ -997,6 +1005,10 @@ export default function AIPhotoModel() {
           <div className="space-y-3">
             {indexedEvents.map((event) => {
               const notifyState = notifyStates[event.id];
+              const evStats = statsByEvent[event.id] || {};
+              const scansCount = evStats.scansCount ?? 0;
+              const downloadsCount = evStats.downloadsCount ?? 0;
+              const leadsCount = evStats.leadsCount ?? 0;
               return (
                 <div
                   key={event.id}
@@ -1014,12 +1026,33 @@ export default function AIPhotoModel() {
                     <span className="text-xs text-gray-500 mt-1">
                       {event.photoCount} Photos • {event.totalSizeBytes ? `${(event.totalSizeBytes / (1024 * 1024)).toFixed(2)} MB` : 'Size N/A'}
                     </span>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-gray-300">
+                        {scansCount} Scans
+                      </span>
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-gray-300">
+                        {downloadsCount} Downloads
+                      </span>
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/20 text-sky-300">
+                        {leadsCount} Leads
+                      </span>
+                    </div>
                     {renderNotifyFeedback(event.id) && (
                       <div className="mt-1">{renderNotifyFeedback(event.id)}</div>
                     )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/admin/crm?eventId=${encodeURIComponent(event.id)}`)}
+                      className="px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 text-sky-300 text-xs font-medium transition-all flex items-center gap-1.5"
+                      title="View CRM Leads for this Event"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      <span>View Leads</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
                     <div className="flex items-center mr-1 md:mr-3 border-r border-zinc-800 pr-2 md:pr-3" title="Allow Client 'Show All' Override">
                       <span className="text-gray-400 text-xs mr-2.5 hidden sm:inline font-medium">Show All:</span>
                       <button

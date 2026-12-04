@@ -2,7 +2,7 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   ChevronLeft, ChevronRight, Camera, Calendar, Folder, FileImage, CheckCircle2,
-  ArrowLeft, LogOut, UserX, AlertTriangle, Heart, X, Save, Loader2, FolderCheck
+  ArrowLeft, LogOut, UserX, AlertTriangle, Heart, X, Save, Loader2, FolderCheck, Star, Sparkles
 } from 'lucide-react';
 import WelcomeHeader from './WelcomeHeader';
 import FolderGrid from './FolderGrid';
@@ -1150,6 +1150,39 @@ function CustomerPortalInner() {
                   navigate(`/client/photoselection/${activeEvent.id}/folder/${id}`);
                 }}
               />
+
+              {savedFoldersCount > 0 && (
+                <div className="mt-8 rounded-2xl glass border border-gold/25 bg-gradient-to-r from-[#100e09] via-[#0b0b0b] to-[#100e09] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <p className="text-[10px] font-bold uppercase tracking-[0.22em] text-gold/80 flex items-center gap-1.5 mb-1">
+                      <Star className="w-3.5 h-3.5 fill-gold text-gold" />
+                      Share Your Experience
+                    </p>
+                    <p className="text-xs sm:text-sm text-silver/75">
+                      Loving your selection gallery? Leave us a quick review or book your next family function.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <a
+                      href="https://share.google/JW8D58ccwmDwbmkir"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl gold-gradient text-black font-semibold text-xs hover:brightness-105 transition-all"
+                    >
+                      <Star className="w-3.5 h-3.5 fill-black" />
+                      <span>Write a Google Review</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/contact')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 font-medium text-xs transition-all"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Planning Another Family Event?</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </motion.div>
           ) : (
             /* LEVEL 2: Photo Grid for specific folder */
@@ -1257,6 +1290,39 @@ function CustomerPortalInner() {
                   <p className="mt-2 text-xs text-emerald-400">{folderSaveNotice}</p>
                 )}
               </div>
+
+              {activeFolderStatus === 'saved' && (
+                <div className="mb-6 rounded-2xl glass border border-gold/25 bg-gradient-to-r from-[#100e09] via-[#0b0b0b] to-[#100e09] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <p className="text-[10px] font-bold uppercase tracking-[0.22em] text-gold/80 flex items-center gap-1.5 mb-0.5">
+                      <Star className="w-3 h-3 fill-gold text-gold" />
+                      Share Your Experience
+                    </p>
+                    <p className="text-xs text-silver/70">
+                      Happy with your photos? Share a Google review or plan your next family event.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <a
+                      href="https://share.google/JW8D58ccwmDwbmkir"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl gold-gradient text-black font-semibold text-xs hover:brightness-105 transition-all"
+                    >
+                      <Star className="w-3.5 h-3.5 fill-black" />
+                      <span>Write a Google Review</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/contact')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gold/30 bg-gold/10 text-gold hover:bg-gold/20 font-medium text-xs transition-all"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Planning Another Family Event?</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <PhotoGrid
                 eventId={activeEvent.id}

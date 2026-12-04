@@ -20,6 +20,11 @@ import {
   AlertTriangle,
   QrCode,
   Upload,
+  User,
+  Phone,
+  Calendar,
+  ArrowRight,
+  Lock,
 } from 'lucide-react';
 import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
@@ -34,6 +39,16 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Camera, CameraResultType, CameraSource, CameraDirection } from '@capacitor/camera';
 import { matchAiFaces } from '../../lib/apiAi';
+import { getValidCustomerToken } from '../../lib/api';
+import {
+  validateLeadName,
+  validateLeadPhone,
+  loadSavedLeadProfile,
+  saveLeadProfile,
+  clearSavedLeadProfile,
+  submitAiLead,
+  trackAiEventMetric,
+} from '../../lib/apiLeads';
 import {
   loadActiveSession,
   saveActiveSession,
@@ -317,6 +332,20 @@ export default function FaceSearch() {
   const [hasWebQrStream, setHasWebQrStream] = useState(false);
   const [webQrError, setWebQrError] = useState('');
 
+  // Guest Lead Gate States
+  const [savedLeadProfile, setSavedLeadProfile] = useState(null);
+  const [leadForm, setLeadForm] = useState({
+    name: '',
+    phone: '',
+    shootInterest: '',
+    eventDate: '',
+    marketingOptIn: true,
+  });
+  const [leadError, setLeadError] = useState('');
+  const [isSubmittingLead, setIsSubmittingLead] = useState(false);
+  const [bgMatchState, setBgMatchState] = useState('idle'); // 'idle' | 'matching' | 'ready' | 'error'
+  const pendingMatchRef = useRef(null);
+
   // Custom JS Masonry State to bypass Safari CSS columns bugs
   const [columnsCount, setColumnsCount] = useState(
     typeof window !== 'undefined' && window.innerWidth >= 768 ? 3 : 2
@@ -350,6 +379,31 @@ export default function FaceSearch() {
   const qrStreamRef = useRef(null);
   const qrDecoderRef = useRef(null);
   const qrFileInputRef = useRef(null);
+
+  useEffect(() => {
+    let active = true;
+    loadSavedLeadProfile().then((profile) => {
+      if (active && profile) {
+        setSavedLeadProfile(profile);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const applyMatchedGalleryState = useCallback((resolvedEventId, saved, photos) => {
+    setActiveSession(saved);
+    setEventId(resolvedEventId);
+    setMatchedPhotos(photos);
+    setNewBadgeUrls(new Set());
+    setDownloadedUrls(new Set());
+    setHasShownAll(false);
+    setHasDownloaded(false);
+    shouldScrollResultsRef.current = true;
+    setStatus('complete');
+    Haptics.notification({ type: NotificationType.Success }).catch(() => {});
+  }, []);
 
   const closeWebQrScanner = useCallback(() => {
     if (qrStreamRef.current) {
@@ -669,6 +723,9 @@ export default function FaceSearch() {
       activeEventIdRef.current = resolvedEventId;
       const vectorArray = Array.from(descriptor);
 
+      // Fire-and-forget scan metric
+      trackAiEventMetric(resolvedEventId, 'scan');
+
       const payload =
         source.type === 'manifest'
           ? {
@@ -682,57 +739,146 @@ export default function FaceSearch() {
               selfieVector: vectorArray,
             };
 
-      const data = await matchAiFaces(payload);
-      const photos = Array.from(new Set((data.photos || data.newPhotos || []).filter(Boolean)));
-      const checkedThrough =
-        data.checkedThrough || source.manifest?.updatedAt || new Date().toISOString();
+      // Immediately start background face matching + caching
+      const matchPromise = (async () => {
+        const data = await matchAiFaces(payload);
+        const photos = Array.from(new Set((data.photos || data.newPhotos || []).filter(Boolean)));
+        const checkedThrough =
+          data.checkedThrough || source.manifest?.updatedAt || new Date().toISOString();
 
-      // Clear any stale prior session before saving the newly active event
-      await clearActiveSession();
+        // Clear any stale prior session before saving the newly active event
+        await clearActiveSession();
 
-      let pushToken = null;
-      if (Capacitor.isNativePlatform() && pushOptIn) {
-        pushToken = await registerAiEventPush(resolvedEventId);
-      }
+        let pushToken = null;
+        if (Capacitor.isNativePlatform() && pushOptIn) {
+          pushToken = await registerAiEventPush(resolvedEventId);
+        }
 
-      const saved = await saveActiveSession({
-        eventId: resolvedEventId,
-        descriptor: vectorArray,
-        matchedUrls: photos,
-        newUrls: [],
-        hasShownAll: false,
-        allEventUrls: [],
-        downloadedUrls: [],
-        lastCheckedAt: checkedThrough,
-        updatedAt: new Date().toISOString(),
-        pushToken,
-      });
-
-      setActiveSession(saved);
-      setEventId(resolvedEventId);
-      setMatchedPhotos(photos);
-      setNewBadgeUrls(new Set());
-      setDownloadedUrls(new Set());
-      setHasShownAll(false);
-      setHasDownloaded(false);
-      shouldScrollResultsRef.current = true;
-      setStatus('complete');
-      Haptics.notification({ type: NotificationType.Success }).catch(() => {});
-
-      // Cache matched photos off-heap in background so reopen renders instantaneously
-      if (photos.length > 0) {
-        cacheMatchedPhotos(resolvedEventId, photos).then(async () => {
-          const resolvedMap = await resolveCachedPhotoUrls(resolvedEventId, photos);
-          setDisplayUrlMap(resolvedMap);
+        const saved = await saveActiveSession({
+          eventId: resolvedEventId,
+          descriptor: vectorArray,
+          matchedUrls: photos,
+          newUrls: [],
+          hasShownAll: false,
+          allEventUrls: [],
+          downloadedUrls: [],
+          lastCheckedAt: checkedThrough,
+          updatedAt: new Date().toISOString(),
+          pushToken,
         });
+
+        // Cache matched photos off-heap in background so reopen renders instantaneously
+        if (photos.length > 0) {
+          cacheMatchedPhotos(resolvedEventId, photos).then(async () => {
+            const resolvedMap = await resolveCachedPhotoUrls(resolvedEventId, photos);
+            setDisplayUrlMap(resolvedMap);
+          });
+        }
+
+        return { resolvedEventId, saved, photos };
+      })();
+
+      const existingCustomerToken = getValidCustomerToken();
+      const existingLeadProfile = savedLeadProfile || (await loadSavedLeadProfile());
+
+      if (existingCustomerToken) {
+        if (existingLeadProfile) {
+          submitAiLead({ ...existingLeadProfile, eventId: resolvedEventId }).catch(() => {});
+        }
+        const result = await matchPromise;
+        applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
+        return;
       }
+
+      if (existingLeadProfile) {
+        setSavedLeadProfile(existingLeadProfile);
+        submitAiLead({ ...existingLeadProfile, eventId: resolvedEventId }).catch(() => {});
+        const result = await matchPromise;
+        applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
+        return;
+      }
+
+      // New guest: show luxury Lead Gate while background match runs
+      setBgMatchState('matching');
+      setLeadError('');
+      pendingMatchRef.current = { promise: matchPromise, eventId: resolvedEventId };
+      matchPromise.then(
+        () => setBgMatchState('ready'),
+        () => setBgMatchState('error')
+      );
+      setStatus('lead_gate');
     } catch (err) {
       console.error(err);
       Haptics.notification({ type: NotificationType.Error }).catch(() => {});
       setStatus('error');
       setErrorMsg(`Error: ${err.message}`);
     }
-  }, [eventId, pushOptIn]);
+  }, [eventId, pushOptIn, savedLeadProfile, applyMatchedGalleryState]);
+
+  const handleLeadGateSubmit = async (e) => {
+    e.preventDefault();
+    setLeadError('');
+
+    const nameCheck = validateLeadName(leadForm.name);
+    if (!nameCheck.valid) {
+      setLeadError(nameCheck.error);
+      return;
+    }
+
+    const phoneCheck = validateLeadPhone(leadForm.phone);
+    if (!phoneCheck.valid) {
+      setLeadError(phoneCheck.error);
+      return;
+    }
+
+    setIsSubmittingLead(true);
+    try {
+      const targetEventId = pendingMatchRef.current?.eventId || activeEventIdRef.current || eventId;
+      const profile = {
+        name: nameCheck.cleaned,
+        phone: phoneCheck.cleaned,
+        shootInterest: leadForm.shootInterest || '',
+        eventDate: leadForm.eventDate.trim(),
+        marketingOptIn: Boolean(leadForm.marketingOptIn),
+      };
+
+      await saveLeadProfile(profile);
+      setSavedLeadProfile(profile);
+
+      submitAiLead({
+        ...profile,
+        eventId: targetEventId,
+        source: 'ai_guest',
+      }).catch(() => {});
+
+      if (pendingMatchRef.current?.promise) {
+        const result = await pendingMatchRef.current.promise;
+        pendingMatchRef.current = null;
+        applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
+      } else {
+        setStatus('complete');
+      }
+    } catch (err) {
+      console.error(err);
+      Haptics.notification({ type: NotificationType.Error }).catch(() => {});
+      setStatus('error');
+      setErrorMsg(`Error: ${err.message}`);
+    } finally {
+      setIsSubmittingLead(false);
+    }
+  };
+
+  const handleSwitchGuestProfile = async () => {
+    await clearSavedLeadProfile();
+    setSavedLeadProfile(null);
+    setLeadForm({
+      name: '',
+      phone: '',
+      shootInterest: '',
+      eventDate: '',
+      marketingOptIn: true,
+    });
+  };
 
   const handleAutoCapture = useCallback(() => {
     if (!videoRef.current) return;
@@ -1002,6 +1148,7 @@ export default function FaceSearch() {
       }
 
       if (downloadedRemoteUrls.length > 0) {
+        trackAiEventMetric(activeSession?.eventId || eventId, 'download');
         const updatedSession = await markPhotosDownloaded(
           downloadedRemoteUrls,
           activeSession?.eventId || eventId
@@ -1747,6 +1894,22 @@ export default function FaceSearch() {
                     </label>
                   )}
 
+                  {savedLeadProfile && !isComplete && (
+                    <div className="flex items-center justify-between px-3.5 py-2 rounded-xl bg-zinc-900/50 border border-zinc-800/70 text-[11px] text-zinc-400">
+                      <span>
+                        Guest profile: <strong className="text-zinc-200 font-medium">{savedLeadProfile.name}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSwitchGuestProfile}
+                        disabled={isProcessing}
+                        className="text-gold hover:text-yellow-300 underline underline-offset-2 transition-colors disabled:opacity-50"
+                      >
+                        Not {savedLeadProfile.name.split(' ')[0]}? Switch
+                      </button>
+                    </div>
+                  )}
+
                   {/* Error */}
                   <AnimatePresence>
                     {errorMsg && (
@@ -2397,6 +2560,173 @@ export default function FaceSearch() {
         )}
       </AnimatePresence>
 
+      {/* Luxury Gold Lead Gate Overlay */}
+      <AnimatePresence>
+        {status === 'lead_gate' && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[85] flex items-center justify-center p-4 bg-black/90 backdrop-blur-md overflow-y-auto"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 16 }}
+              transition={{ type: 'spring', damping: 24, stiffness: 280 }}
+              className="relative w-full max-w-md bg-gradient-to-b from-[#111] via-[#090909] to-black border border-gold/35 rounded-3xl p-6 sm:p-8 shadow-[0_0_60px_rgba(212,175,55,0.18)] my-auto"
+            >
+              <div className="flex items-center justify-center gap-2 mb-4">
+                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-gold/10 border border-gold/25 text-[11px] font-medium text-gold">
+                  {bgMatchState === 'matching' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Scanning event photos in background...</span>
+                    </>
+                  ) : bgMatchState === 'ready' ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-emerald-300">Gallery ready to reveal!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Unlock your event gallery</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="text-center mb-6">
+                <h2 className="text-2xl font-serif text-white mb-1.5">
+                  Reveal Your <span className="text-gold italic">Moments</span>
+                </h2>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  Enter your name &amp; WhatsApp number once to unlock your private AI photo gallery.
+                </p>
+              </div>
+
+              <form onSubmit={handleLeadGateSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-[10px] font-bold text-zinc-400 uppercase tracking-[0.2em] mb-1.5">
+                    Full Name *
+                  </label>
+                  <div className="relative">
+                    <User className="w-4 h-4 text-gold/60 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      required
+                      value={leadForm.name}
+                      onChange={(e) => setLeadForm((prev) => ({ ...prev, name: e.target.value }))}
+                      placeholder="e.g. Karthik Raja"
+                      className="w-full bg-[#050505] border border-zinc-800 rounded-xl pl-10 pr-4 py-3 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-gold/50"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-zinc-400 uppercase tracking-[0.2em] mb-1.5">
+                    WhatsApp Number *
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-gold/60 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      required
+                      value={leadForm.phone}
+                      onChange={(e) => setLeadForm((prev) => ({ ...prev, phone: e.target.value }))}
+                      placeholder="10-digit WhatsApp number"
+                      className="w-full bg-[#050505] border border-zinc-800 rounded-xl pl-10 pr-4 py-3 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-gold/50"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[10px] font-bold text-zinc-400 uppercase tracking-[0.2em] mb-1.5">
+                      Planning a shoot / event?
+                    </label>
+                    <select
+                      value={leadForm.shootInterest}
+                      onChange={(e) =>
+                        setLeadForm((prev) => ({ ...prev, shootInterest: e.target.value }))
+                      }
+                      className="w-full bg-[#050505] border border-zinc-800 rounded-xl px-3 py-3 text-xs text-white focus:outline-none focus:border-gold/50"
+                    >
+                      <option value="">Optional — Just browsing</option>
+                      <option value="Wedding/Reception">Wedding / Reception</option>
+                      <option value="Pre-Wedding/Outdoor">Pre-Wedding / Outdoor</option>
+                      <option value="Puberty/Naming Ceremony">Puberty / Naming Ceremony</option>
+                      <option value="Maternity/Baby">Maternity / Baby</option>
+                      <option value="Family Portraits/Albums">Family Portraits / Albums</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-zinc-400 uppercase tracking-[0.2em] mb-1.5">
+                      Event Date / Month
+                    </label>
+                    <div className="relative">
+                      <Calendar className="w-3.5 h-3.5 text-gold/60 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={leadForm.eventDate}
+                        onChange={(e) =>
+                          setLeadForm((prev) => ({ ...prev, eventDate: e.target.value }))
+                        }
+                        placeholder="e.g. Feb 2027 (optional)"
+                        className="w-full bg-[#050505] border border-zinc-800 rounded-xl pl-8 pr-3 py-3 text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-gold/50"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#050505] border border-zinc-800/80 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={leadForm.marketingOptIn}
+                    onChange={(e) =>
+                      setLeadForm((prev) => ({ ...prev, marketingOptIn: e.target.checked }))
+                    }
+                    className="mt-0.5 h-4 w-4 rounded accent-[#d4af37] cursor-pointer"
+                  />
+                  <span className="text-[11px] text-zinc-300 leading-snug">
+                    Share event photo alerts &amp; Yogi Studio offers on WhatsApp
+                  </span>
+                </label>
+
+                {leadError && (
+                  <div className="p-3 rounded-xl bg-red-950/30 border border-red-900/40 text-red-300 text-xs">
+                    {leadError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={isSubmittingLead}
+                  className="w-full py-3.5 rounded-xl bg-gradient-to-r from-[#b8860b] via-[#d4a017] to-[#f0c040] text-black font-semibold text-sm flex items-center justify-center gap-2 shadow-[0_0_25px_rgba(212,175,55,0.25)] hover:brightness-105 transition-all disabled:opacity-60"
+                >
+                  {isSubmittingLead ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>
+                        {bgMatchState === 'matching' ? 'Finishing AI Match...' : 'Unlocking Gallery...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-4 h-4" />
+                      <span>Reveal My Photos</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Post-Download Modal */}
       <AnimatePresence>
         {showPostDownloadModal && (
@@ -2421,19 +2751,34 @@ export default function FaceSearch() {
                 <Heart className="w-8 h-8 text-gold" />
               </div>
 
-              <h2 className="text-2xl font-serif text-white mb-3">Loved your photos?</h2>
-              <p className="text-zinc-400 text-sm mb-8 leading-relaxed">
-                Thank you for downloading your memories! Would you like to explore more of our cinematic photography?
+              <h2 className="text-2xl font-serif text-white mb-3">Memories Saved!</h2>
+              <p className="text-zinc-400 text-sm mb-7 leading-relaxed">
+                Loved your event photos? Yogi Digital Studio crafts timeless weddings, pre-weddings &amp; family portraits.
               </p>
 
               <button
                 onClick={() => {
-                  window.scrollTo(0, 0);
-                  navigate('/');
+                  setShowPostDownloadModal(false);
+                  const params = new URLSearchParams();
+                  if (savedLeadProfile?.name) params.set('name', savedLeadProfile.name);
+                  if (savedLeadProfile?.phone) params.set('phone', savedLeadProfile.phone);
+                  const qs = params.toString();
+                  navigate(qs ? `/contact?${qs}` : '/contact');
                 }}
-                className="w-full py-4 bg-gradient-to-r from-gold to-yellow-600 text-black font-semibold rounded-xl hover:scale-[1.02] transition-all shadow-[0_0_20px_rgba(255,215,0,0.2)] mb-3"
+                className="w-full py-3.5 px-4 bg-gradient-to-r from-gold to-yellow-600 text-black font-semibold rounded-xl hover:scale-[1.02] transition-all shadow-[0_0_20px_rgba(255,215,0,0.2)] mb-3 flex items-center justify-center gap-2 text-sm"
               >
-                Discover Yogi Studio
+                <span>Book Yogi Studio for Your Function</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowPostDownloadModal(false);
+                  navigate('/#portfolio');
+                }}
+                className="w-full py-3 px-4 bg-zinc-900 hover:bg-zinc-800 border border-gold/30 text-gold font-medium rounded-xl transition-all mb-3 text-sm"
+              >
+                Explore Portfolio &amp; Albums
               </button>
 
               <button
