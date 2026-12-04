@@ -1,3 +1,4 @@
+import { useNavigate } from 'react-router-dom';
 import { MapPin, Phone, Mail } from 'lucide-react';
 import ScrollReveal from '../ui/ScrollReveal';
 import GoldButton from '../ui/GoldButton';
@@ -22,6 +23,7 @@ const WhatsappIcon = ({ className }) => (
 );
 
 export default function ContactFooter() {
+  const navigate = useNavigate();
   const experienceYears = new Date().getFullYear() - 1994;
 
   return (
@@ -74,7 +76,7 @@ export default function ContactFooter() {
               <p className="text-silver/50 text-sm leading-relaxed mb-8 max-w-xs">
                 Ready to create timeless memories? Let&apos;s discuss your vision.
               </p>
-              <GoldButton onClick={() => window.open('https://wa.me/919842775676')}>
+              <GoldButton onClick={() => navigate('/contact')}>
                 Get in Touch
               </GoldButton>
 
