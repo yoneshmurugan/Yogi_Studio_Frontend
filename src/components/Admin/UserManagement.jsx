@@ -704,7 +704,7 @@ function EventDetail({
   event, user, eventFolders, highlightedFolderId, onFocusFolder,
   onBack, onUpdateEvent, onAddFolder, onDeleteFolder, onRenameFolder,
   onAddPhotosToFolder, onDeletePhotoFromFolder, onSetFolderCoverImage,
-  onAcknowledgeFolder,
+  onAcknowledgeFolder, remindStates, onSendReminder,
 }) {
   const [newFolderName, setNewFolderName]   = useState('');
   const [addingFolder, setAddingFolder]     = useState(false);
@@ -999,6 +999,30 @@ function EventDetail({
               {copied ? <Check className="w-4 h-4 text-gold" /> : <Copy className="w-4 h-4" />}
               {copied ? 'Copied!' : 'Copy Link'}
             </button>
+            {(() => {
+              const evKey = `event:${event.id}`;
+              const evState = remindStates?.[evKey];
+              return (
+                <div className="pt-1 space-y-2">
+                  <ReminderButton
+                    label="Send Selection Reminder (App Push)"
+                    variant="block"
+                    loading={evState?.loading}
+                    title={`Send push reminder deep-linking to /client/photoselection/${event.id}`}
+                    onClick={() =>
+                      onSendReminder?.({
+                        key: evKey,
+                        phone: user.phone,
+                        eventId: event.id,
+                        eventName: event.eventName,
+                        userName: user.name,
+                      })
+                    }
+                  />
+                  <ReminderFeedbackPill state={evState} />
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>
@@ -1347,9 +1371,11 @@ function ReminderFeedbackPill({ state }) {
 
 function ReminderButton({ label, loading, onClick, variant = 'compact', title }) {
   const cls =
-    variant === 'header'
-      ? 'w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gold/15 hover:bg-gold/25 border border-gold/30 text-gold text-sm font-medium transition-all disabled:opacity-55 cursor-pointer'
-      : 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gold/10 hover:bg-gold/20 border border-gold/25 text-gold text-xs font-medium transition-colors disabled:opacity-55 cursor-pointer whitespace-nowrap';
+    variant === 'block'
+      ? 'w-full flex items-center justify-center gap-2.5 px-4 py-3 rounded-xl bg-gold/15 hover:bg-gold/25 border border-gold/30 text-gold text-sm font-medium transition-all disabled:opacity-55 cursor-pointer'
+      : variant === 'header'
+        ? 'w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gold/15 hover:bg-gold/25 border border-gold/30 text-gold text-sm font-medium transition-all disabled:opacity-55 cursor-pointer'
+        : 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gold/10 hover:bg-gold/20 border border-gold/25 text-gold text-xs font-medium transition-colors disabled:opacity-55 cursor-pointer whitespace-nowrap';
 
   return (
     <button
@@ -1443,6 +1469,8 @@ function UserDetail({
           onDeletePhotoFromFolder={onDeletePhotoFromFolder}
           onSetFolderCoverImage={onSetFolderCoverImage}
           onAcknowledgeFolder={onAcknowledgeFolder}
+          remindStates={remindStates}
+          onSendReminder={onSendReminder}
         />
       </ErrorBoundary>
     );
