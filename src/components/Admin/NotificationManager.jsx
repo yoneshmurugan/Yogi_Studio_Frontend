@@ -68,9 +68,17 @@ const DESTINATION_ROUTES = [
   { value: '/testimonials', label: 'Client Testimonials (/testimonials)' },
 ];
 
+const TEMPLATE_CATEGORIES = [
+  { id: 'en', label: 'English' },
+  { id: 'tanglish', label: 'Tamil + English' },
+  { id: 'ta', label: 'தமிழ் (Tamil)' },
+];
+
 const PROMO_TEMPLATES = [
+  // ── English (12) ──────────────────────────────────────────────────────────────
   {
     id: 'wedding-season-offer',
+    lang: 'en',
     name: 'Wedding Season Booking',
     category: 'Wedding',
     icon: Heart,
@@ -81,6 +89,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'pre-wedding-couple',
+    lang: 'en',
     name: 'Pre-Wedding & Outdoor Shoot',
     category: 'Pre-Wedding',
     icon: Sparkles,
@@ -91,6 +100,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'engagement-reception',
+    lang: 'en',
     name: 'Engagement, Sangeet & Reception',
     category: 'Celebrations',
     icon: Camera,
@@ -101,6 +111,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'ceremony-coverage',
+    lang: 'en',
     name: 'Puberty & Family Ceremonies',
     category: 'Traditions',
     icon: Sparkles,
@@ -111,6 +122,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'maternity-baby',
+    lang: 'en',
     name: 'Maternity & Baby Milestones',
     category: 'Milestones',
     icon: Heart,
@@ -121,6 +133,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'candid-reels',
+    lang: 'en',
     name: 'Candid Photography & Cinema Reels',
     category: 'Cinema',
     icon: Film,
@@ -131,6 +144,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'drone-highlights',
+    lang: 'en',
     name: 'Aerial Drone & Teaser Films',
     category: 'Aerial & Film',
     icon: Film,
@@ -141,6 +155,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'frames-albums',
+    lang: 'en',
     name: 'Custom Albums & Wall Frames',
     category: 'Albums & Frames',
     icon: Frame,
@@ -151,6 +166,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'portrait-family',
+    lang: 'en',
     name: 'Studio Family & Portrait Sessions',
     category: 'Portraits',
     icon: ImageIcon,
@@ -161,6 +177,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'portfolio-showcase',
+    lang: 'en',
     name: 'Latest Portfolio & Work Showcase',
     category: 'Showcase',
     icon: Compass,
@@ -171,6 +188,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'ai-photo-finder',
+    lang: 'en',
     name: 'Instant AI Event Photo Finder',
     category: 'AI Gallery',
     icon: Camera,
@@ -181,6 +199,7 @@ const PROMO_TEMPLATES = [
   },
   {
     id: 'selection-reminder',
+    lang: 'en',
     name: 'Friendly Photo Selection Reminder',
     category: 'Selection',
     icon: BellRing,
@@ -188,6 +207,186 @@ const PROMO_TEMPLATES = [
     route: '/client',
     title: 'Your Gallery Awaits Selection',
     body: 'Your curated photos are ready in Yogi Studio! Open your gallery to choose your favourites so we can begin album design.',
+  },
+
+  // ── Tamil + English Mixed (8) ─────────────────────────────────────────────────
+  {
+    id: 'wedding-season-tl',
+    lang: 'tanglish',
+    name: 'Wedding Dates Fast-aa Book Aaguthu',
+    category: 'Wedding',
+    icon: Heart,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'Wedding Dates Fast-aa Book Aaguthu!',
+    body: 'Unga 2026 wedding photography & 4K cinema film dates-a Yogi Digital Studio kooda book pannunga — Capturing Future Memories.',
+  },
+  {
+    id: 'pre-wedding-tl',
+    lang: 'tanglish',
+    name: 'Pre-Wedding Outdoor Shoot (Tanglish)',
+    category: 'Pre-Wedding',
+    icon: Sparkles,
+    audience: 'all_devices',
+    route: '/#portfolio',
+    title: 'Dreamy Pre-Wedding & Couple Shoot',
+    body: 'Golden hour-la stylish outdoor couple portraits shoot pannalaama? Yogi Digital Studio team ready — Capturing Future Memories.',
+  },
+  {
+    id: 'frames-albums-tl',
+    lang: 'tanglish',
+    name: 'Custom Albums & Wall Frames (Tanglish)',
+    category: 'Albums & Frames',
+    icon: Frame,
+    audience: 'all_devices',
+    route: '/#portfolio',
+    title: 'Premium Albums & Custom Frames',
+    body: 'Unga best memories-a classy Italian album-aavum wall frame-aavum maathunga. Namma portfolio paarunga — Capturing Future Memories.',
+  },
+  {
+    id: 'candid-reels-tl',
+    lang: 'tanglish',
+    name: 'Candid & 4K Wedding Reels (Tanglish)',
+    category: 'Cinema',
+    icon: Film,
+    audience: 'all_devices',
+    route: '/#portfolio',
+    title: 'Candid Moments & Wedding Reels',
+    body: 'Every natural smile & emotion-a cinematic 4K reels-la paarka Yogi Digital Studio reels collection-a check pannunga — Capturing Future Memories.',
+  },
+  {
+    id: 'ceremony-tl',
+    lang: 'tanglish',
+    name: 'Puberty & Family Functions (Tanglish)',
+    category: 'Traditions',
+    icon: Sparkles,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'Puberty, Baby Naming & Family Functions',
+    body: 'Veetu vishesham edhuva irundhaalum traditional & candid photography-kku Yogi Digital Studio kooda contact pannunga — Capturing Future Memories.',
+  },
+  {
+    id: 'maternity-baby-tl',
+    lang: 'tanglish',
+    name: 'Maternity & Baby Shoot (Tanglish)',
+    category: 'Milestones',
+    icon: Heart,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'Sweet Maternity & Baby Photoshoot',
+    body: 'Cute baby milestones & maternity glow-a safe studio or home setup-la capture pannunga — Yogi Digital Studio.',
+  },
+  {
+    id: 'portrait-family-tl',
+    lang: 'tanglish',
+    name: 'Family Studio Portrait (Tanglish)',
+    category: 'Portraits',
+    icon: ImageIcon,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'Family Studio Portrait Session',
+    body: 'Full family-oda oru timeless portrait edukkanuma? Erode Yogi Digital Studio-la session book pannunga — Capturing Future Memories.',
+  },
+  {
+    id: 'ai-photo-finder-tl',
+    lang: 'tanglish',
+    name: 'AI Event Photo Finder (Tanglish)',
+    category: 'AI Gallery',
+    icon: Camera,
+    audience: 'all_devices',
+    route: '/ai-search',
+    title: 'Unga Event Photos Instant-aa Paakalam!',
+    body: 'Function-la edutha unga photos ellam AI Photo Model-la QR code scan panni illa selfie eduthu seconds-la paakalam!',
+  },
+
+  // ── Pure Tamil (8) ────────────────────────────────────────────────────────────
+  {
+    id: 'wedding-season-ta',
+    lang: 'ta',
+    name: 'திருமண புகைப்பட முன்பதிவு',
+    category: 'Wedding',
+    icon: Heart,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'திருமண நாட்கள் விரைவாக முன்பதிவு!',
+    body: 'உங்கள் திருமண புகைப்படம் மற்றும் 4K சினிமா படப்பிடிப்பிற்கு யோகி டிஜிட்டல் ஸ்டுடியோவை இன்றே முன்பதிவு செய்யுங்கள் — Capturing Future Memories.',
+  },
+  {
+    id: 'pre-wedding-ta',
+    lang: 'ta',
+    name: 'ப்ரீ-வெட்டிங் போட்டோஷூட்',
+    category: 'Pre-Wedding',
+    icon: Sparkles,
+    audience: 'all_devices',
+    route: '/#portfolio',
+    title: 'அழகிய ப்ரீ-வெட்டிங் போட்டோஷூட்',
+    body: 'இயற்கை எழில் கொஞ்சும் இடங்களில் காலத்தால் அழியாத ஜோடி புகைப்படங்கள் — யோகி டிஜிட்டல் ஸ்டுடியோ, Capturing Future Memories.',
+  },
+  {
+    id: 'frames-albums-ta',
+    lang: 'ta',
+    name: 'பிரத்யேக ஆல்பம் & சுவர் பிரேம்கள்',
+    category: 'Albums & Frames',
+    icon: Frame,
+    audience: 'all_devices',
+    route: '/#portfolio',
+    title: 'பிரத்யேக ஆல்பம் & சுவர் பிரேம்கள்',
+    body: 'உங்கள் இனிய நினைவுகளை உயர்தர இத்தாலியன் ஆல்பம் மற்றும் பிரேம்களாக மாற்றுங்கள். எங்கள் போர்ட்ஃபோலியோவைப் பாருங்கள்!',
+  },
+  {
+    id: 'candid-reels-ta',
+    lang: 'ta',
+    name: 'கேன்டிட் & சினிமா ரீல்ஸ்',
+    category: 'Cinema',
+    icon: Film,
+    audience: 'all_devices',
+    route: '/#portfolio',
+    title: 'கேன்டிட் புகைப்படம் & சினிமா ரீல்ஸ்',
+    body: 'உணர்வுபூர்வமான தருணங்களை 4K தரத்தில் சினிமா ரீல்ஸ்களாகப் பாதுகாத்திடுங்கள் — யோகி டிஜிட்டல் ஸ்டுடியோ, Capturing Future Memories.',
+  },
+  {
+    id: 'maternity-baby-ta',
+    lang: 'ta',
+    name: 'சீமந்தம் & குழந்தை போட்டோஷூட்',
+    category: 'Milestones',
+    icon: Heart,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'சீமந்தம் & குழந்தை போட்டோஷூட்',
+    body: 'மழலைச் சிரிப்பும் தாய்மைப் பொலிவும் அழகிய நினைவுகளாக மாற யோகி டிஜிட்டல் ஸ்டுடியோவுடன் இணையுங்கள்.',
+  },
+  {
+    id: 'ceremony-ta',
+    lang: 'ta',
+    name: 'பாரம்பரிய குடும்ப விழா படப்பிடிப்பு',
+    category: 'Traditions',
+    icon: Sparkles,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'பாரம்பரிய குடும்ப விழா படப்பிடிப்பு',
+    body: 'மஞ்சள் நீராட்டு, பெயர் சூட்டு விழா மற்றும் நிச்சயதார்த்த நிகழ்வுகளை அழகுறப் பதிவு செய்ய இன்றே தொடர்பு கொள்ளுங்கள் — Capturing Future Memories.',
+  },
+  {
+    id: 'portrait-family-ta',
+    lang: 'ta',
+    name: 'குடும்ப ஸ்டுடியோ போர்ட்ரெய்ட்',
+    category: 'Portraits',
+    icon: ImageIcon,
+    audience: 'all_devices',
+    route: '/contact',
+    title: 'குடும்ப ஸ்டுடியோ புகைப்பட அமர்வு',
+    body: 'உங்கள் குடும்பத்தின் ஒற்றுமையையும் மகிழ்ச்சியையும் ஈரோடு யோகி டிஜிட்டல் ஸ்டுடியோவில் அழகான போர்ட்ரெய்ட்டாகப் பதிவு செய்யுங்கள்.',
+  },
+  {
+    id: 'selection-reminder-ta',
+    lang: 'ta',
+    name: 'புகைப்படத் தேர்வு நினைவூட்டல்',
+    category: 'Selection',
+    icon: BellRing,
+    audience: 'pending_clients',
+    route: '/client',
+    title: 'உங்கள் புகைப்படங்கள் காத்திருக்கின்றன',
+    body: 'உங்கள் விழாவின் புகைப்படங்கள் செயலியில் தயாராக உள்ளன. உங்களுக்குப் பிடித்த படங்களைத் தேர்வு செய்து ஆல்பம் வடிவமைப்பைத் தொடங்குங்கள்.',
   },
 ];
 
@@ -258,6 +457,12 @@ export default function NotificationManager({ users = [], events = [] }) {
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [activeTemplateId, setActiveTemplateId] = useState('');
+  const [templateCategory, setTemplateCategory] = useState('en');
+
+  const visibleTemplates = useMemo(
+    () => PROMO_TEMPLATES.filter((tpl) => tpl.lang === templateCategory),
+    [templateCategory]
+  );
 
   const [history, setHistory] = useState([]);
   const [stats, setStats] = useState({ totalRegisteredDevices: null, pendingClientsCount: null });
@@ -525,22 +730,47 @@ export default function NotificationManager({ users = [], events = [] }) {
         </motion.div>
       </div>
 
-      {/* 8 Predefined Photography-Based Promotional Templates */}
+      {/* Predefined Photography Promotional Templates across 3 Language Categories */}
       <section className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-3">
           <div>
             <p className="text-gold/70 text-[10px] tracking-[0.35em] uppercase mb-0.5">Quick Start</p>
             <h3 className="font-serif text-xl text-white font-light">
               Photography Promotional Templates
             </h3>
             <p className="text-silver/45 text-xs mt-0.5">
-              Click any card to prefill title, message, target audience, and destination screen.
+              Choose a language category and click any card to prefill title, message, target audience, and destination.
             </p>
+          </div>
+
+          {/* 3 Template Language Categories */}
+          <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white/[0.03] border border-white/[0.06] self-start md:self-auto">
+            {TEMPLATE_CATEGORIES.map((cat) => {
+              const count = PROMO_TEMPLATES.filter((t) => t.lang === cat.id).length;
+              const isActive = templateCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setTemplateCategory(cat.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
+                    isActive
+                      ? 'bg-gold/15 text-gold border border-gold/30 shadow-sm'
+                      : 'text-silver/55 hover:text-white border border-transparent'
+                  }`}
+                >
+                  <span>{cat.label}</span>
+                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${isActive ? 'bg-gold/20 text-gold' : 'bg-white/[0.06] text-silver/45'}`}>
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {PROMO_TEMPLATES.map((tpl) => {
+          {visibleTemplates.map((tpl) => {
             const Icon = tpl.icon;
             const isSelected = activeTemplateId === tpl.id;
             const audBadge = getAudienceBadge(tpl.audience);
