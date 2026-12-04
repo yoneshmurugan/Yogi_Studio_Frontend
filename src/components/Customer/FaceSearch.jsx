@@ -39,7 +39,6 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Camera, CameraResultType, CameraSource, CameraDirection } from '@capacitor/camera';
 import { matchAiFaces } from '../../lib/apiAi';
-import { getValidCustomerToken } from '../../lib/api';
 import {
   validateLeadName,
   validateLeadPhone,
@@ -778,24 +777,39 @@ export default function FaceSearch() {
         return { resolvedEventId, saved, photos };
       })();
 
-      const existingCustomerToken = getValidCustomerToken();
       const existingLeadProfile = savedLeadProfile || (await loadSavedLeadProfile());
 
-      if (existingCustomerToken) {
-        if (existingLeadProfile) {
-          submitAiLead({ ...existingLeadProfile, eventId: resolvedEventId }).catch(() => {});
-        }
-        const result = await matchPromise;
-        applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
-        return;
-      }
-
       if (existingLeadProfile) {
-        setSavedLeadProfile(existingLeadProfile);
-        submitAiLead({ ...existingLeadProfile, eventId: resolvedEventId }).catch(() => {});
-        const result = await matchPromise;
-        applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
-        return;
+        const nameCheck = validateLeadName(existingLeadProfile.name);
+        const phoneCheck = validateLeadPhone(existingLeadProfile.phone);
+
+        if (nameCheck.valid && phoneCheck.valid) {
+          setSavedLeadProfile(existingLeadProfile);
+          try {
+            await submitAiLead({
+              ...existingLeadProfile,
+              eventId: resolvedEventId,
+              source: 'ai_guest',
+            });
+            const result = await matchPromise;
+            applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
+            return;
+          } catch (leadErr) {
+            // If backend rejected a stale cached profile (400), clear it and re-open gate cleanly
+            if (leadErr?.status >= 400 && leadErr?.status < 500) {
+              await clearSavedLeadProfile();
+              setSavedLeadProfile(null);
+            } else {
+              // Network/transient outage fallback: still allow photo reveal
+              const result = await matchPromise;
+              applyMatchedGalleryState(result.resolvedEventId, result.saved, result.photos);
+              return;
+            }
+          }
+        } else {
+          await clearSavedLeadProfile();
+          setSavedLeadProfile(null);
+        }
       }
 
       // New guest: show luxury Lead Gate while background match runs
@@ -842,14 +856,24 @@ export default function FaceSearch() {
         marketingOptIn: Boolean(leadForm.marketingOptIn),
       };
 
+      try {
+        await submitAiLead({
+          ...profile,
+          eventId: targetEventId,
+          source: 'ai_guest',
+        });
+      } catch (leadErr) {
+        // Never swallow backend 4xx validation errors or cache rejected profiles
+        if (leadErr?.status >= 400 && leadErr?.status < 500) {
+          setLeadError(leadErr.message || 'Please check your name and WhatsApp number.');
+          return;
+        }
+        // On transient network failures only, keep flow unblocked while logging error
+        console.warn('submitAiLead network warning:', leadErr);
+      }
+
       await saveLeadProfile(profile);
       setSavedLeadProfile(profile);
-
-      submitAiLead({
-        ...profile,
-        eventId: targetEventId,
-        source: 'ai_guest',
-      }).catch(() => {});
 
       if (pendingMatchRef.current?.promise) {
         const result = await pendingMatchRef.current.promise;

@@ -84,10 +84,10 @@ export function validateLeadName(name) {
     };
   }
 
-  const lowerWords = cleaned.toLowerCase().split(/\s+/);
+  const lowerWords = cleaned.toLowerCase().split(/[^a-z\u0B80-\u0BFF]+/).filter(Boolean);
   if (
     DUMMY_NAME_WORDS.has(cleaned.toLowerCase()) ||
-    lowerWords.every((w) => DUMMY_NAME_WORDS.has(w))
+    lowerWords.some((w) => DUMMY_NAME_WORDS.has(w))
   ) {
     return {
       valid: false,
