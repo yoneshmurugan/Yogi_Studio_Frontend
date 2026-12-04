@@ -3,14 +3,21 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { LogIn, Eye, EyeOff, AlertCircle, Phone, KeyRound, ArrowLeft } from 'lucide-react';
 import { RecaptchaVerifier, signInWithPhoneNumber, signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from '../../lib/firebase';
-import { getValidCustomerToken } from '../../lib/api';
+import {
+  CUSTOMER_TOKEN_KEY,
+  clearAdminSession,
+  getValidAdminToken,
+  getValidCustomerToken,
+  isJwtExpired,
+  persistAdminSession,
+  persistCustomerToken,
+  registerCustomerPushToken,
+} from '../../lib/api';
+import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import GoldButton from '../ui/GoldButton';
 import yogiLogo from '../../assets/yogi-logo-removebg-preview.png';
-
-const ADMIN_DEMO = {
-  email: 'admin@gmail',
-  password: '123456',
-};
 
 export default function LoginPage({ onLoginSuccess, onBack }) {
   // 'client' | 'admin'
@@ -21,6 +28,7 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
   const [otpSent, setOtpSent] = useState(false);
   const [otpCode, setOtpCode] = useState('');
   const [confirmationResult, setConfirmationResult] = useState(null);
+  const [cooldown, setCooldown] = useState(0);
   
   // Admin States
   const [email, setEmail] = useState('');
@@ -33,88 +41,162 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
 
   const otpInputRef = useRef(null);
 
-  // Auto-login check (only if customer JWT is still valid/unexpired)
+  // Auto-login check (only if customer JWT or admin Firebase session is still valid)
   useEffect(() => {
-    const clientToken = getValidCustomerToken();
-    if (clientToken) {
-      onLoginSuccess('customer');
-      return;
-    }
+    let active = true;
 
-    // Check if admin is already logged in
-    const adminToken = localStorage.getItem('adminToken');
-    if (adminToken) {
-      onLoginSuccess('admin');
-      return;
-    }
+    (async () => {
+      let clientToken = getValidCustomerToken();
+      if (!clientToken) {
+        try {
+          const { value } = await Preferences.get({ key: CUSTOMER_TOKEN_KEY });
+          if (value && !isJwtExpired(value)) {
+            await persistCustomerToken(value);
+            clientToken = value;
+          } else if (value && isJwtExpired(value)) {
+            await Preferences.remove({ key: CUSTOMER_TOKEN_KEY }).catch(() => {});
+          }
+        } catch {
+          // Ignore Preferences fallback errors
+        }
+      }
+
+      if (!active) return;
+      if (clientToken) {
+        onLoginSuccess('customer');
+        return;
+      }
+
+      const adminToken = await getValidAdminToken();
+      if (active && adminToken) {
+        onLoginSuccess('admin');
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
   }, [onLoginSuccess]);
 
   // Clear stale reCAPTCHA instances (important for React Hot Reload)
   useEffect(() => {
     if (window.recaptchaVerifier) {
-      try { window.recaptchaVerifier.clear(); } catch (e) {}
+      try { window.recaptchaVerifier.clear(); } catch { /* ignore stale verifier cleanup */ }
       window.recaptchaVerifier = null;
     }
     return () => {
       if (window.recaptchaVerifier) {
-        try { window.recaptchaVerifier.clear(); } catch (e) {}
+        try { window.recaptchaVerifier.clear(); } catch { /* ignore stale verifier cleanup */ }
         window.recaptchaVerifier = null;
       }
     };
   }, []);
 
+  // Cooldown timer
+  useEffect(() => {
+    let timer;
+    if (cooldown > 0) {
+      timer = setInterval(() => setCooldown((c) => c - 1), 1000);
+    }
+    return () => clearInterval(timer);
+  }, [cooldown]);
+
   const setupRecaptcha = () => {
     if (!window.recaptchaVerifier) {
       window.recaptchaVerifier = new RecaptchaVerifier(auth, 'recaptcha-container', {
         'size': 'invisible',
-        'callback': (response) => {
+        'callback': () => {
           // reCAPTCHA solved, allow signInWithPhoneNumber.
         }
       });
     }
   };
 
-  const handleClientSubmit = async (e) => {
-    e.preventDefault();
+  const sendOTP = async () => {
+    if (cooldown > 0) return;
     setError('');
     setIsLoading(true);
 
-    if (!otpSent) {
-      if (phone.length < 8) {
-        setError('Please enter a valid phone number');
+    if (phone.length < 8) {
+      setError('Please enter a valid phone number');
+      setIsLoading(false);
+      return;
+    }
+    
+    const formattedPhone = phone.startsWith('+') ? phone : `+91${phone}`;
+
+    try {
+      // Pre-check phone number
+      const checkRes = await fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/auth/check-phone`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: formattedPhone })
+      });
+      
+      if (!checkRes.ok) {
+        setError('Phone number not registered. Please contact the studio.');
         setIsLoading(false);
         return;
       }
-      
-      const formattedPhone = phone.startsWith('+') ? phone : `+91${phone}`;
 
-      try {
-        // Pre-check phone number
-        const checkRes = await fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/auth/check-phone`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone: formattedPhone })
+      if (Capacitor.isNativePlatform()) {
+        // --- Native Flow (Bypasses reCAPTCHA) ---
+        const result = await new Promise((resolve, reject) => {
+          let sentListener = null;
+          let errListener = null;
+
+          const cleanup = () => {
+            if (sentListener) sentListener.remove();
+            if (errListener) errListener.remove();
+          };
+
+          FirebaseAuthentication.addListener('phoneCodeSent', (event) => {
+            cleanup();
+            resolve(event.verificationId);
+          }).then(l => sentListener = l);
+
+          FirebaseAuthentication.addListener('phoneVerificationFailed', (event) => {
+            cleanup();
+            reject(new Error(event.message));
+          }).then(l => errListener = l);
+
+          FirebaseAuthentication.signInWithPhoneNumber({
+            phoneNumber: formattedPhone,
+          }).then((res) => {
+            if (res && res.verificationId) {
+              cleanup();
+              resolve(res.verificationId);
+            }
+          }).catch((err) => {
+            cleanup();
+            reject(err);
+          });
         });
         
-        if (!checkRes.ok) {
-          setError('Phone number not registered. Please contact the studio.');
-          setIsLoading(false);
-          return;
-        }
-
+        setConfirmationResult(result);
+      } else {
+        // --- Web Flow (Requires reCAPTCHA) ---
         setupRecaptcha();
         const appVerifier = window.recaptchaVerifier;
-
         const confirmation = await signInWithPhoneNumber(auth, formattedPhone, appVerifier);
         setConfirmationResult(confirmation);
-        setOtpSent(true);
-        setIsLoading(false);
-        setTimeout(() => otpInputRef.current?.focus(), 100);
-      } catch (err) {
-        console.error("Login Flow Error:", err);
-        setError("Failed to process request. Check terminal console logs.");
-        setIsLoading(false);
       }
+      
+      setOtpSent(true);
+      setCooldown(60);
+      setIsLoading(false);
+      setTimeout(() => otpInputRef.current?.focus(), 100);
+    } catch (err) {
+      console.error("Login Flow Error:", err);
+      setError(err.message || "Failed to process request. Try again.");
+      setIsLoading(false);
+    }
+  };
+
+  const handleClientSubmit = async (e) => {
+    e.preventDefault();
+    if (!otpSent) {
+      await sendOTP();
     } else {
       // Verify OTP
       if (otpCode.length < 4) {
@@ -124,20 +206,33 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
       }
       
       try {
-        const result = await confirmationResult.confirm(otpCode);
-        const user = result.user;
+        let userPhoneNumber = '';
+        
+        if (Capacitor.isNativePlatform()) {
+          // --- Native OTP Verification ---
+          const result = await FirebaseAuthentication.confirmVerificationCode({
+            verificationId: confirmationResult,
+            verificationCode: otpCode,
+          });
+          userPhoneNumber = result?.user?.phoneNumber || `+91${phone.replace(/^\+91/, '')}`;
+        } else {
+          // --- Web OTP Verification ---
+          const result = await confirmationResult.confirm(otpCode);
+          userPhoneNumber = result.user.phoneNumber;
+        }
         
         // AWS Backend Handshake
         const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/customer/auth/verify-otp`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone: user.phoneNumber })
+          body: JSON.stringify({ phone: userPhoneNumber })
         });
         
         const data = await response.json();
         
         if (response.ok) {
-          localStorage.setItem('studio_session_token', data.token);
+          await persistCustomerToken(data.token);
+          registerCustomerPushToken(data.token, { interactive: true }).catch(() => {});
           setIsLoading(false);
           onLoginSuccess('customer');
         } else {
@@ -156,23 +251,38 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
     e.preventDefault();
     setError('');
     setIsLoading(true);
+    const trimmedEmail = email.trim();
 
     try {
-      // Authenticate with Firebase using Email/Password
-      const userCredential = await signInWithEmailAndPassword(auth, email, password);
-      
-      // Fetch the secure Firebase ID token
-      const idToken = await userCredential.user.getIdToken(true);
-      
-      // Store token for backend auth verification
-      localStorage.setItem('adminToken', idToken);
-      localStorage.setItem('adminAuth', 'true'); // Keep for UI state backward compatibility
-      
+      let idToken = '';
+      if (Capacitor.isNativePlatform()) {
+        // --- Native Flow using Capacitor Firebase Plugin ---
+        const signInResult = await FirebaseAuthentication.signInWithEmailAndPassword({
+          email: trimmedEmail,
+          password,
+        });
+        const tokenRes = await FirebaseAuthentication.getIdToken({ forceRefresh: true });
+        idToken = tokenRes?.token || signInResult?.credential?.idToken || '';
+      } else {
+        // --- Web Flow using Firebase JS SDK ---
+        const userCredential = await signInWithEmailAndPassword(auth, trimmedEmail, password);
+        idToken = await userCredential.user.getIdToken(true);
+      }
+
+      if (!idToken) {
+        throw new Error('Failed to retrieve authentication token. Please try again.');
+      }
+
+      // Clear any stale sessionStorage tokens and persist admin session in localStorage + Preferences
+      await clearAdminSession();
+      await persistAdminSession(idToken);
+
+      setIsLoading(false);
       onLoginSuccess('admin');
     } catch (err) {
       console.error("Admin Login Error:", err);
-      // Firebase throws specific errors we can catch, but a generic message is safer for security
-      setError('Invalid admin credentials or unauthorized.');
+      await clearAdminSession();
+      setError(err.message || 'Invalid admin credentials or unauthorized.');
       setIsLoading(false);
     }
   };
@@ -192,7 +302,7 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.5 }}
-      className="min-h-screen flex items-center justify-center px-6 py-20 relative"
+      className="min-h-screen-safe flex items-center justify-center px-6 pt-32 pb-20 relative safe-top safe-bottom"
     >
       {/* Background */}
       <div className="absolute inset-0">
@@ -211,7 +321,7 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
         initial={{ opacity: 0, y: 30, scale: 0.95 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.6, delay: 0.2 }}
-        className="relative z-10 w-full max-w-md"
+        className="relative z-10 w-full max-w-md mt-24 md:mt-16"
       >
         <div className="glass rounded-3xl p-8 md:p-10 border border-white/[0.05]">
           
@@ -307,6 +417,8 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
                       <input
                         ref={otpInputRef}
                         type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
                         value={otpCode}
                         onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
                         placeholder="6-digit code"
@@ -318,6 +430,16 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
                     <p className="text-xs text-silver/40 mt-3 text-center">
                       We've sent a code to <span className="text-white font-medium">{phone}</span>
                     </p>
+                    <div className="flex justify-center mt-3">
+                      <button
+                        type="button"
+                        onClick={sendOTP}
+                        disabled={cooldown > 0 || isLoading}
+                        className={`text-xs ${cooldown > 0 ? 'text-silver/40 cursor-not-allowed' : 'text-gold hover:text-gold-light'} transition-colors font-medium`}
+                      >
+                        {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend Code'}
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -339,7 +461,7 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
                 {/* Submit */}
                 <GoldButton
                   type="submit"
-                  disabled={isLoading || (!otpSent && !phone) || (otpSent && !otpCode)}
+                  disabled={isLoading || (!otpSent && (!phone || cooldown > 0)) || (otpSent && !otpCode)}
                   className="w-full flex items-center justify-center gap-2"
                 >
                   {isLoading ? (
@@ -351,7 +473,11 @@ export default function LoginPage({ onLoginSuccess, onBack }) {
                   ) : (
                     <>
                       <LogIn className="w-4 h-4" />
-                      {otpSent ? 'Verify & Sign In' : 'Send OTP'}
+                      {!otpSent && cooldown > 0 
+                        ? `Resend OTP in ${cooldown}s` 
+                        : otpSent 
+                          ? 'Verify & Sign In' 
+                          : 'Send OTP'}
                     </>
                   )}
                 </GoldButton>

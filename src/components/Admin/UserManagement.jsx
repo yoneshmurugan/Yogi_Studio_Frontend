@@ -4,7 +4,8 @@ import {
   Folder, FolderOpen, Upload, Trash2, Edit2, Download, Mail,
   ChevronDown, ChevronUp, CheckCircle2, RefreshCw,
   Search, UserX, ChevronRight, Plus, Calendar, MessageCircle, Copy,
-  Check, X, FileImage, Phone, Camera, CheckSquare, ArrowLeft, Star, Unlock
+  Check, X, FileImage, Phone, Camera, CheckSquare, ArrowLeft, Star, Unlock,
+  BellRing, BellOff, AlertCircle, Loader2
 } from 'lucide-react';
 import { QRCode } from 'react-qr-code';
 import imageCompression from 'browser-image-compression';
@@ -14,6 +15,7 @@ import { ErrorBoundary } from '../ErrorBoundary';
 import JSZip from 'jszip';
 import { saveFileHelper } from '../../lib/nativeSave';
 import { adminFetch, acknowledgeFolderDownload } from '../../lib/api';
+import { remindUserSelection } from '../../lib/apiPush';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
@@ -1289,6 +1291,84 @@ function EventDetail({
   );
 }
 
+function pickRemindableEvent(userEvents = []) {
+  const activeOrInProgress = userEvents.filter(
+    (ev) => ev.status === 'selection_in_progress' || ev.status === 'active'
+  );
+  if (activeOrInProgress.length === 0) return null;
+  return [...activeOrInProgress].sort((a, b) => {
+    const tb = new Date(b.updatedAt || b.createdAt || 0).getTime();
+    const ta = new Date(a.updatedAt || a.createdAt || 0).getTime();
+    return tb - ta;
+  })[0];
+}
+
+function ReminderFeedbackPill({ state }) {
+  if (!state || state.loading) return null;
+
+  if (state.error) {
+    return (
+      <span
+        title={state.error}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-red-500/15 text-red-300 border border-red-500/30 max-w-[150px] truncate"
+      >
+        <AlertCircle className="w-3 h-3 flex-shrink-0" />
+        <span className="truncate">Failed</span>
+      </span>
+    );
+  }
+
+  if (state.status === 'sent') {
+    return (
+      <span
+        title={state.tooltip || 'Selection reminder push sent'}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap"
+      >
+        <CheckCircle2 className="w-3 h-3 flex-shrink-0" />
+        Sent ✓
+      </span>
+    );
+  }
+
+  if (state.status === 'no_device') {
+    return (
+      <span
+        title={state.tooltip || "Client hasn't opened the YogiStudio mobile app or enabled notifications yet."}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-400/10 text-amber-300 border border-amber-400/25 whitespace-nowrap"
+      >
+        <BellOff className="w-3 h-3 flex-shrink-0" />
+        No app device yet
+      </span>
+    );
+  }
+
+  return null;
+}
+
+function ReminderButton({ label, loading, onClick, variant = 'compact', title }) {
+  const cls =
+    variant === 'header'
+      ? 'w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gold/15 hover:bg-gold/25 border border-gold/30 text-gold text-sm font-medium transition-all disabled:opacity-55 cursor-pointer'
+      : 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gold/10 hover:bg-gold/20 border border-gold/25 text-gold text-xs font-medium transition-colors disabled:opacity-55 cursor-pointer whitespace-nowrap';
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={Boolean(loading)}
+      title={title}
+      className={cls}
+    >
+      {loading ? (
+        <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+      ) : (
+        <BellRing className="w-3.5 h-3.5 flex-shrink-0" />
+      )}
+      <span>{loading ? 'Sending…' : label}</span>
+    </button>
+  );
+}
+
 // ── User Detail ────────────────────────────────────────────────────────────────
 function UserDetail({
   user, userEvents, folders, initialEventId, highlightedFolderId, onFocusFolder,
@@ -1296,6 +1376,7 @@ function UserDetail({
   onAddFolder, onDeleteFolder, onRenameFolder,
   onAddPhotosToFolder, onDeletePhotoFromFolder, onSetFolderCoverImage,
   onDeleteUser, onAcknowledgeFolder, onRefreshData,
+  remindStates, onSendReminder,
 }) {
   const [showCreateEvent, setShowCreateEvent] = useState(false);
   const [selectedEventId, setSelectedEventId] = useState(initialEventId || null);
@@ -1422,12 +1503,44 @@ function UserDetail({
             )}
           </div>
         </div>
-        <button
-          onClick={() => setDeleteTarget({ type: 'user', id: user.id })}
-          className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm hover:bg-red-500/20 transition-all sm:ml-auto"
-        >
-          <Trash2 className="w-4 h-4" /> Delete User
-        </button>
+        {(() => {
+          const userRemindKey = `user:${user.phone}`;
+          const userRemindState = remindStates?.[userRemindKey];
+          const activeEvent = pickRemindableEvent(userEvents);
+
+          return (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto sm:ml-auto">
+              <div className="flex flex-wrap items-center gap-2">
+                <ReminderButton
+                  label="Send Selection Reminder"
+                  variant="header"
+                  loading={userRemindState?.loading}
+                  title={
+                    activeEvent
+                      ? `Send selection reminder for ${activeEvent.eventName}`
+                      : `Send selection reminder to ${user.name}`
+                  }
+                  onClick={() =>
+                    onSendReminder?.({
+                      key: userRemindKey,
+                      phone: user.phone,
+                      eventId: activeEvent?.id,
+                      eventName: activeEvent?.eventName,
+                      userName: user.name,
+                    })
+                  }
+                />
+                <ReminderFeedbackPill state={userRemindState} />
+              </div>
+              <button
+                onClick={() => setDeleteTarget({ type: 'user', id: user.id })}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm hover:bg-red-500/20 transition-all"
+              >
+                <Trash2 className="w-4 h-4" /> Delete User
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Events */}
@@ -1523,8 +1636,43 @@ function UserDetail({
                     </div>
                   )}
 
-                  <div className="mt-3 flex items-center justify-end text-gold/50 group-hover:text-gold transition-colors text-xs">
-                    View <ChevronRight className="w-3.5 h-3.5 ml-1" />
+                  <div className="mt-3 pt-3 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2">
+                    {(ev.status === 'active' || ev.status === 'selection_in_progress') ? (
+                      <div
+                        className="flex flex-wrap items-center gap-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {(() => {
+                          const evKey = `event:${ev.id}`;
+                          const evState = remindStates?.[evKey];
+                          return (
+                            <>
+                              <ReminderButton
+                                label="Remind for this Event"
+                                loading={evState?.loading}
+                                title={`Send push deep-linking to /client/photoselection/${ev.id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSendReminder?.({
+                                    key: evKey,
+                                    phone: user.phone,
+                                    eventId: ev.id,
+                                    eventName: ev.eventName,
+                                    userName: user.name,
+                                  });
+                                }}
+                              />
+                              <ReminderFeedbackPill state={evState} />
+                            </>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      <span />
+                    )}
+                    <div className="flex items-center text-gold/50 group-hover:text-gold transition-colors text-xs ml-auto">
+                      View <ChevronRight className="w-3.5 h-3.5 ml-1" />
+                    </div>
                   </div>
                 </motion.div>
               );
@@ -1639,7 +1787,74 @@ export default function UserManagement({
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
+  const [remindStates, setRemindStates] = useState({});
   const highlightedFolderId = searchParams.get('folderId');
+
+  const handleSendReminder = async ({ key, phone, eventId, eventName, userName }) => {
+    if (!key || !phone || remindStates[key]?.loading) return;
+
+    setRemindStates((prev) => ({
+      ...prev,
+      [key]: { loading: true, status: null, tooltip: '', error: '' },
+    }));
+
+    try {
+      const res = await remindUserSelection(phone, { eventId, eventName, userName });
+      const registeredDevices = Number(res?.registeredDevices ?? 0);
+      const sentCount = Number(res?.sentCount ?? 0);
+      const failedCount = Number(res?.failedCount ?? 0);
+
+      if (registeredDevices === 0) {
+        setRemindStates((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            status: 'no_device',
+            tooltip:
+              res?.message ||
+              "Client hasn't opened the YogiStudio mobile app or enabled notifications yet.",
+            error: '',
+          },
+        }));
+      } else if (sentCount > 0) {
+        setRemindStates((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            status: 'sent',
+            tooltip:
+              res?.message ||
+              `Sent to ${sentCount} of ${registeredDevices} registered device(s).`,
+            error: '',
+          },
+        }));
+      } else {
+        const errorMsg =
+          Array.isArray(res?.errors) && res.errors.length > 0
+            ? res.errors.join(' | ')
+            : res?.message || `Failed to deliver (${failedCount} failed)`;
+        setRemindStates((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            status: 'error',
+            tooltip: '',
+            error: errorMsg,
+          },
+        }));
+      }
+    } catch (err) {
+      setRemindStates((prev) => ({
+        ...prev,
+        [key]: {
+          loading: false,
+          status: 'error',
+          tooltip: '',
+          error: err?.message || 'Failed to send reminder.',
+        },
+      }));
+    }
+  };
 
   let selectedUser = null;
   let initialEventId = null;
@@ -1693,6 +1908,8 @@ export default function UserManagement({
         onDeleteUser={(id) => { onDeleteUser(id); navigate('/admin/users'); }}
         onAcknowledgeFolder={onAcknowledgeFolder}
         onRefreshData={onRefreshData}
+        remindStates={remindStates}
+        onSendReminder={handleSendReminder}
       />
     );
   }
@@ -1744,21 +1961,32 @@ export default function UserManagement({
       ) : (
         <div className="space-y-2">
           {filtered.map((user) => {
-            const eventCount = events.filter((e) => e.customerPhone === user.phone).length;
+            const userEvents = events.filter((e) => e.customerPhone === user.phone);
+            const eventCount = userEvents.length;
+            const targetEvent = pickRemindableEvent(userEvents);
+            const remindKey = `user:${user.phone}`;
+            const userRemindState = remindStates[remindKey];
             return (
-              <motion.button
+              <motion.div
                 key={user.id}
+                role="button"
+                tabIndex={0}
                 layout
                 whileHover={{ x: 2 }}
                 whileTap={{ scale: 0.99 }}
                 onClick={() => navigate(`/admin/users/${user.id}`)}
-                className="w-full glass rounded-xl px-5 py-4 flex items-center gap-4 text-left border border-white/[0.04] hover:border-gold/20 transition-all group"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    navigate(`/admin/users/${user.id}`);
+                  }
+                }}
+                className="w-full glass rounded-xl px-5 py-4 flex flex-wrap sm:flex-nowrap items-center gap-3 sm:gap-4 text-left border border-white/[0.04] hover:border-gold/20 transition-all group cursor-pointer"
               >
                 {/* Avatar */}
                 {(() => {
                   let coverImg = null;
-                  const uEvents = events.filter(e => e.customerPhone === user.phone);
-                  for (const ev of uEvents) {
+                  for (const ev of userEvents) {
                     const evFolders = folders.filter(f => String(f.eventId) === String(ev.id));
                     for (const f of evFolders) {
                       if (f.coverImage) { coverImg = f.coverImage; break; }
@@ -1784,9 +2012,37 @@ export default function UserManagement({
                 </div>
 
                 {/* Stats */}
-                <div className="hidden sm:flex items-center gap-6 text-xs text-silver/40">
+                <div className="hidden lg:flex items-center gap-6 text-xs text-silver/40">
                   <span>{eventCount} event{eventCount !== 1 ? 's' : ''}</span>
                   <span>Since {new Date(user.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+                </div>
+
+                {/* Per-user selection reminder action */}
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  className="flex items-center gap-2 flex-shrink-0 ml-auto sm:ml-0"
+                >
+                  <ReminderFeedbackPill state={userRemindState} />
+                  <ReminderButton
+                    label="Remind"
+                    loading={userRemindState?.loading}
+                    title={
+                      targetEvent
+                        ? `Send selection reminder for ${targetEvent.eventName}`
+                        : `Send selection reminder to ${user.name}`
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSendReminder({
+                        key: remindKey,
+                        phone: user.phone,
+                        eventId: targetEvent?.id,
+                        eventName: targetEvent?.eventName,
+                        userName: user.name,
+                      });
+                    }}
+                  />
                 </div>
 
                 {/* Status + arrow */}
@@ -1797,7 +2053,7 @@ export default function UserManagement({
                   {user.status}
                 </span>
                 <ChevronRight className="w-4 h-4 text-silver/20 group-hover:text-gold transition-colors flex-shrink-0" />
-              </motion.button>
+              </motion.div>
             );
           })}
         </div>

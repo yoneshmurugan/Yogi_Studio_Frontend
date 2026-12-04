@@ -2,9 +2,8 @@ import { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import {
   Users, Camera, Clock, CheckCircle, ImageIcon,
-  ArrowRight, FolderOpen, BellRing, Loader2, Send, AlertCircle,
+  ArrowRight, FolderOpen,
 } from 'lucide-react';
-import { sendAdminTestPush } from '../../lib/apiAi';
 
 // ── Animated counter ──────────────────────────────────────────────────────────
 function AnimatedNumber({ target, duration = 1200 }) {
@@ -136,29 +135,6 @@ function RecentEventRow({ event, userName, folders, onNavigateEvent }) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 export default function AdminOverview({ users, events, folders, onNavigate, onNavigateEvent }) {
-  const [pushEventId, setPushEventId] = useState('');
-  const [pushMessage, setPushMessage] = useState('');
-  const [isSendingPush, setIsSendingPush] = useState(false);
-  const [pushResult, setPushResult] = useState(null);
-
-  const handleTriggerTestPush = async (e) => {
-    e.preventDefault();
-    if (isSendingPush) return;
-    setIsSendingPush(true);
-    setPushResult(null);
-    try {
-      const res = await sendAdminTestPush({
-        eventId: pushEventId,
-        body: pushMessage,
-      });
-      setPushResult({ ok: true, ...res });
-    } catch (err) {
-      setPushResult({ ok: false, error: err.message || 'Failed to send test notification' });
-    } finally {
-      setIsSendingPush(false);
-    }
-  };
-
   const totalUsers    = users.length;
   const totalEvents   = events.length;
   const awaitApproval = events.filter((e) => e.status === 'awaiting_approval').length;
@@ -334,85 +310,6 @@ export default function AdminOverview({ users, events, folders, onNavigate, onNa
             })}
           </motion.div>
         </div>
-      </div>
-
-      {/* Push Notification Test Trigger */}
-      <div className="glass rounded-2xl p-5 sm:p-6 border border-gold/20 bg-gold/[0.02]">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-gold/10 border border-gold/20">
-              <BellRing className="w-5 h-5 text-gold" />
-            </div>
-            <div>
-              <h2 className="font-serif text-lg text-white font-light">Push Notification Check</h2>
-              <p className="text-silver/50 text-xs">
-                Send a test notification to registered mobile devices (or target a specific AI Event ID)
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <form onSubmit={handleTriggerTestPush} className="grid grid-cols-1 md:grid-cols-[220px_1fr_auto] gap-3">
-          <input
-            type="text"
-            value={pushEventId}
-            onChange={(e) => setPushEventId(e.target.value)}
-            placeholder="Event ID (optional)"
-            className="bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-silver/35 focus:outline-none focus:border-gold/40"
-          />
-          <input
-            type="text"
-            value={pushMessage}
-            onChange={(e) => setPushMessage(e.target.value)}
-            placeholder="Custom test message (optional)"
-            className="bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-silver/35 focus:outline-none focus:border-gold/40"
-          />
-          <button
-            type="submit"
-            disabled={isSendingPush}
-            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gold text-black font-medium text-sm hover:bg-amber-300 transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
-          >
-            {isSendingPush ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Sending...
-              </>
-            ) : (
-              <>
-                <Send className="w-4 h-4" />
-                Trigger Push Notification
-              </>
-            )}
-          </button>
-        </form>
-
-        {pushResult && (
-          <div
-            className={`mt-3 rounded-xl px-4 py-3 text-xs border flex items-start gap-2.5 ${
-              pushResult.ok
-                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
-                : 'bg-red-500/10 border-red-500/25 text-red-300'
-            }`}
-          >
-            {pushResult.ok ? (
-              <CheckCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-            ) : (
-              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-            )}
-            <div className="space-y-1">
-              <p className="font-medium">
-                {pushResult.ok
-                  ? `${pushResult.message} (Devices: ${pushResult.registeredDevices ?? 0} · Sent: ${pushResult.sentCount ?? 0} · Failed: ${pushResult.failedCount ?? 0}${pushResult.cleanedCount ? ` · Cleaned stale: ${pushResult.cleanedCount}` : ''})`
-                  : pushResult.error}
-              </p>
-              {Array.isArray(pushResult.errors) && pushResult.errors.length > 0 && (
-                <p className="text-amber-300/90 font-mono text-[11px]">
-                  FCM error: {pushResult.errors.join(' | ')}
-                </p>
-              )}
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Quick actions */}

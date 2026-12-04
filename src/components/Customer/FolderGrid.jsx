@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion';
 import { Folder, ImageIcon, CheckCircle2, AlertCircle } from 'lucide-react';
+import { queueCachePhoto, useCachedImageSrc } from '../../lib/clientCache';
 
 const container = {
   hidden: {},
@@ -11,7 +12,23 @@ const item = {
   visible: { opacity: 1, y: 0, transition: { type: 'spring', stiffness: 100, damping: 20 } },
 };
 
+function FolderCoverImage({ eventId, remoteUrl, alt }) {
+  const resolvedSrc = useCachedImageSrc(eventId, remoteUrl);
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt}
+      loading="lazy"
+      onLoad={() => {
+        if (eventId && remoteUrl) queueCachePhoto(eventId, remoteUrl);
+      }}
+      className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+    />
+  );
+}
+
 export default function FolderGrid({
+  eventId,
   folders,
   onSelectFolder,
   customerProfileImage,
@@ -60,11 +77,10 @@ export default function FolderGrid({
               {/* Cover Image */}
               <div className="relative aspect-[4/3] rounded-2xl overflow-hidden mb-3 bg-charcoal/50 border border-white/[0.05] group-hover:border-gold/30 transition-colors">
                 {coverPhoto || customerProfileImage ? (
-                  <img
-                    src={folder.coverImage || customerProfileImage || coverPhoto?.url}
+                  <FolderCoverImage
+                    eventId={eventId}
+                    remoteUrl={folder.coverImage || customerProfileImage || coverPhoto?.url}
                     alt={folder.name}
-                    loading="lazy"
-                    className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
                   />
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center text-silver/20">

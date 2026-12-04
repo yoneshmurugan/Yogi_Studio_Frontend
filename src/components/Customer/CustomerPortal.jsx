@@ -20,12 +20,22 @@ import { getAuth, deleteUser, signOut } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
-  CUSTOMER_TOKEN_KEY,
   getValidCustomerToken,
   clearCustomerSession,
   customerFetch,
   saveFolderProgress,
+  getCustomerPhoneFromToken,
+  refreshCustomerSessionIfNeeded,
+  registerCustomerPushToken,
 } from '../../lib/api';
+import {
+  loadCachedCustomerEvents,
+  peekCachedCustomerEvents,
+  saveCachedCustomerEvents,
+  purgeEventPhotoCache,
+  useCachedImageSrc,
+  queueCachePhoto,
+} from '../../lib/clientCache';
 
 const computeFolderSignature = (folder, selectedIds, rejectedIds, comments) => {
   const photos = folder?.photos || [];
@@ -57,6 +67,20 @@ const formatSavedTimestamp = (iso) => {
   }
 };
 
+function CachedEventCoverAvatar({ eventId, src }) {
+  const resolvedSrc = useCachedImageSrc(eventId, src);
+  return (
+    <img
+      src={resolvedSrc}
+      alt="Profile"
+      onLoad={() => {
+        if (eventId && src) queueCachePhoto(eventId, src);
+      }}
+      className="w-full h-full object-cover"
+    />
+  );
+}
+
 export default function CustomerPortal() {
   return (
     <Routes>
@@ -74,32 +98,92 @@ function CustomerPortalInner() {
   const [searchParams] = useSearchParams();
   const queryFolderId = searchParams.get('folderId');
   const queryClient = useQueryClient();
-  const token = getValidCustomerToken();
+  const [token] = useState(() => getValidCustomerToken());
+  const customerPhone = useMemo(() => getCustomerPhoneFromToken(token), [token]);
   const isRedirectingRef = useRef(false);
 
-  const handleSessionExpired = useCallback((alertMessage) => {
+  const [bootstrappedCache, setBootstrappedCache] = useState(() => {
+    const peeked = token ? peekCachedCustomerEvents(customerPhone) : undefined;
+    return {
+      ready: !token || peeked !== undefined,
+      events: peeked ?? null,
+    };
+  });
+
+  useEffect(() => {
+    if (!token) return;
+    refreshCustomerSessionIfNeeded(token).catch(() => {});
+    registerCustomerPushToken(token).catch(() => {});
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    loadCachedCustomerEvents(customerPhone)
+      .then((cached) => {
+        if (!active) return;
+        setBootstrappedCache({ ready: true, events: cached });
+        if (Array.isArray(cached) && cached.length > 0) {
+          queryClient.setQueryData(
+            ['customer', 'events', token],
+            (existing) => existing ?? cached,
+            { updatedAt: 0 }
+          );
+        }
+      })
+      .catch(() => {
+        if (active) setBootstrappedCache({ ready: true, events: null });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [token, customerPhone, queryClient]);
+
+  const handleSessionExpired = useCallback(async (alertMessage) => {
     if (isRedirectingRef.current) return;
     isRedirectingRef.current = true;
-    localStorage.removeItem(CUSTOMER_TOKEN_KEY);
-    sessionStorage.setItem('redirectUrl', `${window.location.pathname}${window.location.search}`);
-    queryClient.clear();
+    const redirectTarget = `${window.location.pathname}${window.location.search}`;
+    await clearCustomerSession(queryClient, { clearCache: false, preserveRedirectUrl: true }).catch(() => {});
+    sessionStorage.setItem('redirectUrl', redirectTarget);
     if (alertMessage) alert(alertMessage);
     navigate('/login', { replace: true });
   }, [navigate, queryClient]);
 
-  const { data: eventsData, isLoading, error: queryError, refetch } = useQuery({
+  const { data: eventsData, isLoading, error: queryError, dataUpdatedAt, refetch } = useQuery({
     queryKey: ['customer', 'events', token],
     queryFn: async () => {
       if (!token) throw new Error('No session token');
       const data = await customerFetch('/customer/events/current', {}, token);
-      return data.events || [];
+      const fetchedEvents = data.events || [];
+      saveCachedCustomerEvents(customerPhone, fetchedEvents).catch(() => {});
+      return fetchedEvents;
     },
     enabled: !!token,
+    initialData: () => (token ? peekCachedCustomerEvents(customerPhone) ?? undefined : undefined),
+    initialDataUpdatedAt: 0,
     retry: (failureCount, err) => err?.status !== 401 && failureCount < 1,
   });
 
-  const events = useMemo(() => eventsData || [], [eventsData]);
+  const events = useMemo(
+    () => eventsData ?? bootstrappedCache.events ?? [],
+    [eventsData, bootstrappedCache.events]
+  );
   const error = queryError?.message || '';
+
+  const purgedEventsRef = useRef(new Set());
+  useEffect(() => {
+    events.forEach((ev) => {
+      if (
+        ev?.id &&
+        (ev.status === 'complete' || ev.status === 'downloaded') &&
+        !purgedEventsRef.current.has(String(ev.id))
+      ) {
+        purgedEventsRef.current.add(String(ev.id));
+        purgeEventPhotoCache(ev.id).catch(() => {});
+      }
+    });
+  }, [events]);
 
   const [eventOverrides, setEventOverrides] = useState({});
   const activeEvent = useMemo(() => {
@@ -123,7 +207,7 @@ function CustomerPortalInner() {
 
   const handleCustomerLogout = async () => {
     flushPendingProgress(false);
-    clearCustomerSession(queryClient);
+    await clearCustomerSession(queryClient);
     try {
       if (Capacitor.isNativePlatform()) {
         await FirebaseAuthentication.signOut();
@@ -141,7 +225,7 @@ function CustomerPortalInner() {
       if (Capacitor.isNativePlatform()) {
         // Native deletion using Capacitor Firebase Auth
         await FirebaseAuthentication.deleteUser();
-        clearCustomerSession(queryClient);
+        await clearCustomerSession(queryClient);
         navigate('/');
       } else {
         // Web deletion using Firebase JS SDK
@@ -149,7 +233,7 @@ function CustomerPortalInner() {
         const user = auth.currentUser;
         if (user) {
           await deleteUser(user);
-          clearCustomerSession(queryClient);
+          await clearCustomerSession(queryClient);
           navigate('/');
         } else {
           alert('Could not authenticate your session. Please sign out and log back in to delete your account.');
@@ -197,10 +281,21 @@ function CustomerPortalInner() {
     };
   }, [activeEvent?.id, selectedIds, rejectedIds, comments, token]);
 
-  // Hydrate event state during render when activeEvent changes (avoids setState-in-effect cascades & flicker)
-  const [lastHydratedEventId, setLastHydratedEventId] = useState(null);
-  if ((activeEvent?.id || null) !== lastHydratedEventId) {
-    setLastHydratedEventId(activeEvent?.id || null);
+  // Hydrate event state during render when activeEvent changes or fresh server data arrives before edits
+  const [hydratedState, setHydratedState] = useState({ eventId: null, serverUpdatedAt: 0 });
+  const currentEventId = activeEvent?.id || null;
+  const shouldHydrateFromServerUpdate =
+    Boolean(activeEvent) &&
+    dataUpdatedAt > 0 &&
+    dataUpdatedAt !== hydratedState.serverUpdatedAt &&
+    dirtyTick === 0 &&
+    !savingFolderId;
+
+  if (currentEventId !== hydratedState.eventId || shouldHydrateFromServerUpdate) {
+    setHydratedState({
+      eventId: currentEventId,
+      serverUpdatedAt: dataUpdatedAt || 0,
+    });
     if (!activeEvent) {
       setSelectedIds(new Set());
       setRejectedIds(new Set());
@@ -263,6 +358,17 @@ function CustomerPortalInner() {
     cancelPendingProgress();
   }, [activeEvent?.id, cancelPendingProgress]);
 
+  const updateCachedEventFields = useCallback((targetEventId, patch, overrideToken = token) => {
+    const updated = queryClient.setQueryData(['customer', 'events', overrideToken], (old) =>
+      Array.isArray(old)
+        ? old.map((e) => (String(e.id) === String(targetEventId) ? { ...e, ...patch } : e))
+        : old
+    );
+    if (Array.isArray(updated)) {
+      saveCachedCustomerEvents(customerPhone, updated).catch(() => {});
+    }
+  }, [queryClient, token, customerPhone]);
+
   const flushPendingProgress = useCallback((isBackgroundOrUnmount = false) => {
     if (!hasPendingProgressRef.current) return;
     if (saveTimeoutRef.current) {
@@ -281,9 +387,11 @@ function CustomerPortalInner() {
 
     if (!evId || !curToken) return;
 
+    const selectedArr = [...curSel];
+    const rejectedArr = [...curRej];
     const bodyStr = JSON.stringify({
-      selectedPhotoIds: [...curSel],
-      rejectedPhotoIds: [...curRej],
+      selectedPhotoIds: selectedArr,
+      rejectedPhotoIds: rejectedArr,
       photoComments: curCom,
     });
 
@@ -298,14 +406,26 @@ function CustomerPortalInner() {
         ...(useKeepalive ? { keepalive: true } : {}),
       },
       curToken
-    ).catch((err) => {
-      if (err?.status === 401 && isMountedRef.current) {
-        handleSessionExpired('Your session has expired. Please sign in again to continue saving your progress.');
-        return;
-      }
-      console.error('Failed to sync progress:', err);
-    });
-  }, [handleSessionExpired]);
+    )
+      .then(() => {
+        updateCachedEventFields(
+          evId,
+          {
+            selectedPhotoIds: selectedArr,
+            rejectedPhotoIds: rejectedArr,
+            photoComments: curCom,
+          },
+          curToken
+        );
+      })
+      .catch((err) => {
+        if (err?.status === 401 && isMountedRef.current) {
+          handleSessionExpired('Your session has expired. Please sign in again to continue saving your progress.');
+          return;
+        }
+        console.error('Failed to sync progress:', err);
+      });
+  }, [handleSessionExpired, updateCachedEventFields]);
 
   // Debounced save to backend when user edits selections/comments
   useEffect(() => {
@@ -557,21 +677,12 @@ function CustomerPortalInner() {
           photoComments: payload.photoComments,
         },
       }));
-      queryClient.setQueryData(['customer', 'events', token], (old) =>
-        Array.isArray(old)
-          ? old.map((e) =>
-              String(e.id) === String(activeEvent.id)
-                ? {
-                    ...e,
-                    folderProgress: nextProgress,
-                    selectedPhotoIds: payload.selectedPhotoIds,
-                    rejectedPhotoIds: payload.rejectedPhotoIds,
-                    photoComments: payload.photoComments,
-                  }
-                : e
-            )
-          : old
-      );
+      updateCachedEventFields(activeEvent.id, {
+        folderProgress: nextProgress,
+        selectedPhotoIds: payload.selectedPhotoIds,
+        rejectedPhotoIds: payload.rejectedPhotoIds,
+        photoComments: payload.photoComments,
+      });
 
       const wasUpdated = existingFp?.status === 'saved';
       setFolderSaveNotice(
@@ -630,6 +741,7 @@ function CustomerPortalInner() {
         ...prev,
         [String(activeEvent.id)]: { ...(prev[String(activeEvent.id)] || {}), status: 'awaiting_approval' },
       }));
+      updateCachedEventFields(activeEvent.id, { status: 'awaiting_approval' });
       queryClient.invalidateQueries({ queryKey: ['customer', 'events'] });
     },
     onError: (err) => {
@@ -659,6 +771,7 @@ function CustomerPortalInner() {
         ...prev,
         [String(activeEvent.id)]: { ...(prev[String(activeEvent.id)] || {}), status: 'selection_in_progress' },
       }));
+      updateCachedEventFields(activeEvent.id, { status: 'selection_in_progress' });
       queryClient.invalidateQueries({ queryKey: ['customer', 'events'] });
     },
     onError: (err) => {
@@ -694,7 +807,13 @@ function CustomerPortalInner() {
   const reviewedCount = validSelectedCount + validRejectedCount;
 
   // ── Loading & Error States ────────────────────────────────────────────────
-  if (!token || isLoading || queryError?.status === 401) {
+  const showBootSpinner =
+    !token ||
+    queryError?.status === 401 ||
+    (!bootstrappedCache.ready && events.length === 0) ||
+    (isLoading && events.length === 0);
+
+  if (showBootSpinner) {
     return (
       <div className="min-h-screen-safe bg-[#050505] flex items-center justify-center">
         <div className="w-6 h-6 border-2 border-gold/30 border-t-gold rounded-full animate-spin" />
@@ -751,7 +870,7 @@ function CustomerPortalInner() {
     );
   }
 
-  if (error && !isNoEvents) {
+  if (error && !isNoEvents && events.length === 0) {
     return (
       <div className="min-h-screen-safe bg-[#050505] flex flex-col items-center justify-center p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] text-center safe-top">
         <p className="text-red-400 mb-2 max-w-md">{error}</p>
@@ -832,15 +951,16 @@ function CustomerPortalInner() {
         >
           {(() => {
             let coverImg = null;
+            let coverEventId = null;
             for (const ev of events) {
               for (const f of ev.folders || []) {
-                if (f.coverImage) { coverImg = f.coverImage; break; }
-                if (!coverImg && f.photos?.[0]?.url) { coverImg = f.photos[0].url; }
+                if (f.coverImage) { coverImg = f.coverImage; coverEventId = ev.id; break; }
+                if (!coverImg && f.photos?.[0]?.url) { coverImg = f.photos[0].url; coverEventId = ev.id; }
               }
               if (coverImg) break;
             }
             return coverImg ? (
-              <img src={coverImg} alt="Profile" className="w-full h-full object-cover" />
+              <CachedEventCoverAvatar eventId={coverEventId} src={coverImg} />
             ) : (
               <div className="w-full h-full gold-gradient flex items-center justify-center">
                 <Camera className="w-10 h-10 text-black" strokeWidth={1.5} />
@@ -1017,6 +1137,7 @@ function CustomerPortalInner() {
                 </button>
               )}
               <FolderGrid
+                eventId={activeEvent.id}
                 folders={folders}
                 customerProfileImage={activeEvent.customerProfileImage}
                 selectedIds={selectedIds}
@@ -1138,6 +1259,7 @@ function CustomerPortalInner() {
               </div>
 
               <PhotoGrid
+                eventId={activeEvent.id}
                 photos={currentFolderPhotos}
                 selectedIds={selectedIds}
                 rejectedIds={rejectedIds}
@@ -1154,6 +1276,7 @@ function CustomerPortalInner() {
       <AnimatePresence>
         {lightboxIdx !== null && activeFolder && (
           <GalleryLightbox
+            eventId={activeEvent.id}
             photos={currentFolderPhotos}
             startIndex={lightboxIdx}
             selectedIds={selectedIds}
